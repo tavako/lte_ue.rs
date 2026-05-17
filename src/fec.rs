@@ -1,19 +1,63 @@
-/// Reverses the 3GPP Rate Matching (Puncturing/Repetition)
-/// Converts the 1920 PBCH soft bits back to the 120 bits needed for Viterbi
 pub fn rate_dematch_pbch(descrambled_llrs: &[f32]) -> Vec<f32> {
-    // The PBCH transmits 1920 bits over 4 subframes.
-    // The actual encoded payload is only 40 bits * 3 (Rate 1/3) = 120 bits.
-    // Rate matching cyclically repeats these 120 bits 16 times (16 * 120 = 1920).
-    
-    let mut dematched = vec![0.0; 120];
-    
+    // Step 1: Soft-combine all 16 repetitions (1920 → 120 LLRs).
+    // The rate matcher cyclically repeats the 120-bit encoded payload 16 times.
+    let mut circ = vec![0.0f32; 120];
     for (i, &llr) in descrambled_llrs.iter().enumerate() {
-        // By adding the Log-Likelihood Ratios (LLRs) together, we mathematically 
-        // combine the 16 redundant transmissions to pull the signal out of the noise.
-        dematched[i % 120] += llr; 
+        circ[i % 120] += llr;
     }
-    
-    dematched
+
+    // Step 2: The 120 combined LLRs represent three separately-interleaved streams:
+    //   circ[0..40]   = interleaved stream C0 (systematic bits)
+    //   circ[40..80]  = interleaved stream C1 (parity 1)
+    //   circ[80..120] = interleaved stream C2 (parity 2)
+    //
+    // Sub-block de-interleaver (TS 36.212 §5.1.4.1.1):
+    // The forward interleaver writes K=40 bits into a 2×32 matrix (padded with 24
+    // dummy bits at the front → positions 0..23 dummy, 24..63 real), permutes
+    // columns by P, then reads out row-by-row skipping dummies.
+    // The inverse maps each output index back to its source bit index.
+    let p: [usize; 32] = [
+        0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+        1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
+    ];
+
+    // Build de-interleave map: interleaved_output[i] → d_buffer[map[i]]
+    //
+    // The forward interleaver reads the permuted matrix ROW-BY-ROW:
+    //   for row in 0..2, for col in 0..32:
+    //     source = row*32 + P[col]
+    //     if source >= 24: emit d[source-24]
+    // The inverse must use the SAME scan order so map[out_idx] = source-24.
+    let mut map = [0usize; 40];
+    let mut out_idx = 0;
+    for row in 0..2usize {
+        for col in 0..32usize {
+            let src = row * 32 + p[col];
+            if src >= 24 {
+                map[out_idx] = src - 24;
+                out_idx += 1;
+            }
+        }
+    }
+
+    // Step 3: Apply inverse permutation to each stream independently.
+    let mut d0 = vec![0.0f32; 40];
+    let mut d1 = vec![0.0f32; 40];
+    let mut d2 = vec![0.0f32; 40];
+    for i in 0..40 {
+        d0[map[i]] = circ[i];
+        d1[map[i]] = circ[40 + i];
+        d2[map[i]] = circ[80 + i];
+    }
+
+    // Step 4: Merge into (d0, d1, d2) triplets expected by the Viterbi decoder.
+    let mut out = Vec::with_capacity(120);
+    for i in 0..40 {
+        out.push(d0[i]);
+        out.push(d1[i]);
+        out.push(d2[i]);
+    }
+    out
 }
 
 /// Viterbi Decoder for LTE 1/3 Rate Tail-Biting Convolutional Code (K=7)

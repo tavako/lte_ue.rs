@@ -39,6 +39,8 @@ pub enum AppMessage {
     MibDecoded { 
         freq_mhz: f64, pci: u16, bandwidth: String, sfn: u32, antennas: u8, phich: String 
     },
+    /// 240 equalized QPSK (I, Q) pairs sent to UI for constellation display
+    ConstellationUpdate(Vec<[f64; 2]>),
     SweepComplete,
 }
 pub mod pbch_decoder {
@@ -61,8 +63,25 @@ pub mod pbch_decoder {
         // Blind decode the 4 possible 10ms phases within the 40ms cycle
         for phase in 0..4 {
             let mut trial_llrs = pbch_llrs.clone();
+
+            // 0. Normalize LLRs to unit RMS so Viterbi branch metrics are
+            //    consistent regardless of received signal amplitude.
+            let rms = (trial_llrs.iter().map(|x| x * x).sum::<f32>() / trial_llrs.len() as f32).sqrt();
+            if rms > 1e-6 {
+                let scale = 1.0 / rms;
+                trial_llrs.iter_mut().for_each(|x| *x *= scale);
+            }
             
+            // Diagnostic: on phase 0, log first 8 QPSK symbol coords (re,im pairs).
+            // Good equalization → values near ±1. Random → channel estimate is wrong.
+            if phase == 0 {
+                let pts: Vec<String> = trial_llrs.chunks(2).take(8)
+                    .map(|c| format!("({:.2},{:.2})", c[0], c[1])).collect();
+                let _ = tx.send(AppMessage::Log(format!("  [QPSK] {}", pts.join(" "))));
+            }
+
             // 1. Descramble using the specific phase offset
+
             let offset = phase * 480;
             for (i, llr) in trial_llrs.iter_mut().enumerate() {
                 if full_scrambling[offset + i] == 1 {
@@ -264,7 +283,7 @@ pub mod lte {
     pub fn extract_sss(
         rx_buffer: &[Complex32], pss_peak_index: usize, n_id_2: usize, 
         sss_refs: &[(Vec<Vec<Complex32>>, Vec<Vec<Complex32>>)]
-    ) -> (u16, f32) {
+    ) -> (u16, f32, bool) { // returns (n_id_1, confidence, is_subframe_0)
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
 
@@ -296,6 +315,7 @@ pub mod lte {
         let base_sss_start = pss_peak_index.saturating_sub(FFT_SIZE + cp_len);
         let mut best_n_id_1 = 0;
         let mut max_corr = 0.0;
+        let mut best_is_sf0 = true;
         let (sf0_seqs, sf5_seqs) = &sss_refs[n_id_2];
 
         for offset in -2_isize..=2_isize {
@@ -321,6 +341,7 @@ pub mod lte {
                 if corr_sf0.re > max_corr { 
                     max_corr = corr_sf0.re;
                     best_n_id_1 = n_id_1;
+                    best_is_sf0 = true;
                 }
 
                 let mut corr_sf5 = Complex32::new(0.0, 0.0);
@@ -328,47 +349,165 @@ pub mod lte {
                 if corr_sf5.re > max_corr {
                     max_corr = corr_sf5.re;
                     best_n_id_1 = n_id_1;
+                    best_is_sf0 = false;
                 }
             }
         }
 
-        (best_n_id_1 as u16, max_corr)
+        (best_n_id_1 as u16, max_corr, best_is_sf0)
     }
 
-    /// Extracts PBCH subcarriers and calculates Soft Bits (LLRs) for MIB decoding
-    pub fn extract_pbch_llrs(rx_buffer: &[Complex32], pss_index: usize, pci: u16) -> Option<Vec<f32>> {
+    pub fn get_crs_center(n_s: u32, l: u32, pci: u16) -> Vec<Complex32> {
+        // TS 36.211 §6.10.1.1: c_init = 2^10*(7*(n_s+1)+l+1)*(2*N_ID+1) + 2*N_ID
+        let c_init = (1 << 10) * (7 * (n_s + 1) + l + 1) * (2 * pci as u32 + 1) + 2 * pci as u32;
+        let mut seq = crate::scrambling::GoldSequence::new(c_init);
+        // We need r(104) to r(115) for the center 6 PRBs
+        for _ in 0..208 { seq.next_bit(); }
+        
+        let mut crs = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let c_re = seq.next_bit();
+            let c_im = seq.next_bit();
+            let re = (1.0 - 2.0 * (c_re as f32)) / std::f32::consts::SQRT_2;
+            let im = (1.0 - 2.0 * (c_im as f32)) / std::f32::consts::SQRT_2;
+            crs.push(Complex32::new(re, im));
+        }
+        crs
+    }
+
+    fn interpolate_channel(pilots: &[(usize, Complex32)]) -> Vec<Complex32> {
+        let mut h = vec![Complex32::new(0.0, 0.0); 72];
+        for k in 0..72 {
+            let mut left = pilots[0];
+            let mut right = pilots[pilots.len() - 1];
+            for p in pilots {
+                if p.0 <= k && p.0 >= left.0 { left = *p; }
+                if p.0 >= k && p.0 <= right.0 { right = *p; }
+            }
+            if left.0 == right.0 {
+                h[k] = left.1;
+            } else {
+                let t = (k - left.0) as f32 / (right.0 - left.0) as f32;
+                h[k] = left.1 * (1.0 - t) + right.1 * t;
+            }
+        }
+        // Extrapolate for edges
+        for k in 0..pilots[0].0 { h[k] = pilots[0].1; }
+        for k in pilots[pilots.len()-1].0..72 { h[k] = pilots[pilots.len()-1].1; }
+        h
+    }
+
+    /// Extracts PBCH subcarriers and returns exactly 480 QPSK soft bits (LLRs).
+    ///
+    /// `pbch_start` = first sample of PBCH symbol 0's CP (immediately after PSS body
+    ///  when PSS is at subframe 0, or +9600 samples when PSS is at subframe 5).
+    pub fn extract_pbch_llrs(
+        rx_buffer: &[Complex32],
+        pss_index: usize,
+        pci: u16,
+        pbch_start: usize,
+    ) -> Option<Vec<f32>> {
+        if pss_index + FFT_SIZE > rx_buffer.len() { return None; }
+
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
-        // 240 PBCH subcarriers * 2 (QPSK) = 480 soft bits
-        let mut pbch_llrs = Vec::with_capacity(480);
 
-        let cp_len = 9;
-        let mut current_idx = pss_index + FFT_SIZE; // PBCH starts exactly after PSS
-        let v_shift = (pci % 3) as usize;
+        // ── Step 1: Channel estimation via PSS ───────────────────────────────
+        // The PSS occupies the 62 center subcarriers (±1..±31). Because we know the
+        // ideal sequence, we can divide received by ideal to get H(k) for those 62
+        // subcarriers. This is bandwidth-agnostic — no CRS sequence needed here.
+        let n_id_2 = (pci % 3) as usize;
+        let u = match n_id_2 { 0 => 25, 1 => 29, _ => 34 };
 
-        for symbol in 0..4 {
-            current_idx += cp_len; // Skip CP
-            if current_idx + FFT_SIZE > rx_buffer.len() { return None; }
-
-            let mut sym_buf = rx_buffer[current_idx..current_idx + FFT_SIZE].to_vec();
-            fft.process(&mut sym_buf);
-
-            let mut extracted = Vec::with_capacity(72);
-            for i in (FFT_SIZE - 36)..FFT_SIZE { extracted.push(sym_buf[i]); }
-            for i in 1..=36 { extracted.push(sym_buf[i]); }
-
-            for (k, sc) in extracted.iter().enumerate() {
-                // Skip CRS on symbols 0 and 1
-                if (symbol == 0 || symbol == 1) && (k % 3 == v_shift) {
-                    continue;
-                }
-                pbch_llrs.push(sc.re); 
-                pbch_llrs.push(sc.im);
-            }
-
-            current_idx += FFT_SIZE;
+        // Build ideal PSS in frequency order matching our 72-SC extraction:
+        //   SC index 0..35 = FFT bins [FFT_SIZE-36..FFT_SIZE-1]  (neg freqs, low→high)
+        //   SC index 36..71 = FFT bins [1..36]                   (pos freqs, low→high)
+        // PSS occupies SC indices 5..35 (neg, 31 SCs) and 36..66 (pos, 31 SCs).
+        let mut pss_ideal = vec![Complex32::new(0.0, 0.0); 62];
+        for n in 0usize..=30 {
+            let phase = -PI * (u as f32) * (n as f32) * ((n + 1) as f32) / 63.0;
+            pss_ideal[n] = Complex32::new(phase.cos(), phase.sin());
+        }
+        for n in 31usize..=61 {
+            let phase = -PI * (u as f32) * ((n + 1) as f32) * ((n + 2) as f32) / 63.0;
+            pss_ideal[n] = Complex32::new(phase.cos(), phase.sin());
         }
 
+        // FFT the received PSS window
+        let mut pss_buf = rx_buffer[pss_index..pss_index + FFT_SIZE].to_vec();
+        fft.process(&mut pss_buf);
+
+        // Extract 72 center SCs from PSS FFT
+        let mut pss_rx_sc = vec![Complex32::new(0.0, 0.0); 72];
+        for i in 0..36 { pss_rx_sc[i]      = pss_buf[FFT_SIZE - 36 + i]; }
+        for i in 0..36 { pss_rx_sc[36 + i] = pss_buf[1 + i]; }
+
+        // Build per-subcarrier channel estimate h[k] = Y_pss[k] / X_pss[k]
+        // PSS covers SC indices 5..66 (the inner 62 of 72).
+        const PSS_OFFSET: usize = 5;
+        let mut h_est = vec![Complex32::new(1.0, 0.0); 72];
+        for k in 0..62 {
+            let y = pss_rx_sc[k + PSS_OFFSET];
+            let x = pss_ideal[k];
+            let x_pow = x.norm_sqr();
+            if x_pow > 1e-10 {
+                h_est[k + PSS_OFFSET] = y * x.conj() / x_pow;
+            }
+        }
+        // Constant extrapolation to the 5 edge SCs not covered by PSS
+        for k in 0..PSS_OFFSET            { h_est[k]  = h_est[PSS_OFFSET]; }
+        for k in (PSS_OFFSET + 62)..72    { h_est[k]  = h_est[PSS_OFFSET + 61]; }
+
+        // ── Step 2: PBCH symbol extraction with SISO equalization ────────────
+        // PBCH is 4 OFDM symbols (sym 0-3 of slot 1).
+        // CPs: sym0 = 10 samples (extended first-symbol CP), sym1-3 = 9 samples.
+        //
+        // CRS occupies every 6th SC in symbols 0 and 1 for BOTH port 0 and port 1:
+        //   port 0: k % 6 == v_shift
+        //   port 1: k % 6 == (v_shift + 3) % 6
+        // This gives 24 CRS SCs per symbol → 72-24=48 data SCs in sym 0,1.
+        // Symbols 2 and 3 have no CRS → 72 data SCs each.
+        // Total data SCs: 48+48+72+72 = 240 QPSK symbols → 480 LLRs. ✓
+        let v0 = (pci % 6) as usize;
+        let v1 = (v0 + 3) % 6;
+        let cps = [10usize, 9, 9, 9];
+
+        let mut pbch_llrs = Vec::with_capacity(480);
+        let mut ptr = pbch_start; // points to start of PBCH sym 0 CP
+
+        for symbol in 0..4usize {
+            ptr += cps[symbol]; // skip CP
+            if ptr + FFT_SIZE > rx_buffer.len() { return None; }
+
+            let mut sym_buf = rx_buffer[ptr..ptr + FFT_SIZE].to_vec();
+            fft.process(&mut sym_buf);
+
+            // Extract 72 center SCs
+            let mut rx_sc = vec![Complex32::new(0.0, 0.0); 72];
+            for i in 0..36 { rx_sc[i]      = sym_buf[FFT_SIZE - 36 + i]; }
+            for i in 0..36 { rx_sc[36 + i] = sym_buf[1 + i]; }
+
+            ptr += FFT_SIZE;
+
+            for k in 0..72usize {
+                // Skip CRS positions in symbols 0 and 1 (both port 0 and port 1)
+                if symbol < 2 && (k % 6 == v0 || k % 6 == v1) {
+                    continue;
+                }
+                // MRC equalization: d̂ = Y · H*
+                // We do NOT divide by |H|² here. Dividing (ZF) amplifies noise
+                // catastrophically when the PSS pilot estimate is noisy on weak
+                // subcarriers. MRC naturally up-weights strong subcarriers and
+                // is optimal for a single receive antenna.
+                let eq = rx_sc[k] * h_est[k].conj();
+                pbch_llrs.push(eq.re);
+                pbch_llrs.push(eq.im);
+            }
+        }
+
+        if pbch_llrs.len() != 480 {
+            return None; // sanity check
+        }
         Some(pbch_llrs)
     }
 }
@@ -380,7 +519,10 @@ fn run_sdr_thread(
     mode: ScanMode, 
     cfg: ScannerConfig, 
     tx: Sender<AppMessage>, 
-    stop: Arc<AtomicBool>
+    stop: Arc<AtomicBool>,
+    cfo_min_hz: f32,
+    cfo_max_hz: f32,
+    cfo_step_hz: f32,
 ) {
     let _ = tx.send(AppMessage::Log("Initializing USRP...".to_string()));
     let mut usrp = match Usrp::open("type=b200") {
@@ -463,21 +605,78 @@ fn run_sdr_thread(
         }
 
         if cell_found {
-            let (n_id_1, _) = lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
+            let (n_id_1, _, is_sf0) = lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
             final_n_id_1 = n_id_1;
             pci = 3 * n_id_1 + (best_root_idx as u16);
 
             // If we are in Deep Analyzer Mode, decode PBCH immediately and break
             if !is_sweep {
-                if let Some(llrs) = lte::extract_pbch_llrs(&rx_buffer, pss_peak_index, pci) {
-                    // --- Call the new PBCH Pipeline ---
-                    if let Some(msg) = pbch_decoder::decode(llrs, pci, freq / 1e6, &tx) {
-                        let _ = tx.send(msg);
-                    }
+                // In LTE FDD slot 1 the symbol order is:
+                //   [PBCH0][PBCH1][PBCH2][PBCH3][sym4][sym5][PSS]
+                // Offset from start of PBCH CP to start of PSS useful data:
+                //   138 + 5×137 + 9 = 832 samples
+                // PBCH is BEFORE the PSS → go back 832 samples from PSS data start.
+                const PBCH_TO_PSS: usize = 832;
+                let samples_5ms = (config::SAMPLE_RATE * 0.005) as usize;
+
+                let sf0_pss_index = if is_sf0 {
+                    pss_peak_index
+                } else if pss_peak_index >= samples_5ms {
+                    pss_peak_index - samples_5ms
                 } else {
-                    let _ = tx.send(AppMessage::Log("Failed to extract PBCH subcarriers (buffer too short).".into()));
+                    pss_peak_index + samples_5ms
+                };
+
+                if sf0_pss_index < PBCH_TO_PSS {
+                    let _ = tx.send(AppMessage::Log(
+                        "[ERR] PSS too close to buffer start.".into()));
+                    break;
                 }
-                break; // Stop after analyzing the target cell
+                let pbch_start = sf0_pss_index - PBCH_TO_PSS;
+
+                let sf_label = if is_sf0 { "SF0" } else { "SF5" };
+                let _ = tx.send(AppMessage::Log(format!(
+                    "[DBG] PCI={} SSS={} | sf0_pss={} pbch_start={}", pci, sf_label, sf0_pss_index, pbch_start
+                )));
+
+
+                let mut decoded = false;
+                let mut cfo = cfo_min_hz;
+                while cfo <= cfo_max_hz + 0.5 {
+                    let mut cfo_rx = rx_buffer.clone();
+                    let phase_inc = -2.0 * std::f32::consts::PI * cfo / config::SAMPLE_RATE as f32;
+                    for (i, sample) in cfo_rx.iter_mut().enumerate() {
+                        let phase = phase_inc * (i as f32);
+                        *sample *= Complex32::new(phase.cos(), phase.sin());
+                    }
+
+                    // Use sf0_pss_index so h_avg is estimated from the PSS closest to PBCH
+                    if let Some(llrs) = lte::extract_pbch_llrs(&cfo_rx, sf0_pss_index, pci, pbch_start) {
+                        // Normalize LLRs to unit RMS before display so constellation fits ±2
+                        let rms = (llrs.iter().map(|x| x * x).sum::<f32>() / llrs.len() as f32).sqrt();
+                        let scale = if rms > 1e-6 { 1.0 / rms } else { 1.0 };
+                        let const_pts: Vec<[f64; 2]> = llrs.chunks(2)
+                            .map(|c| [(c[0] * scale) as f64, (c[1] * scale) as f64])
+                            .collect();
+                        let _ = tx.send(AppMessage::ConstellationUpdate(const_pts));
+
+                        let _ = tx.send(AppMessage::Log(format!("  [CFO {:+.1}kHz] rms={:.3}",
+                            cfo / 1000.0, rms)));
+                        if let Some(msg) = pbch_decoder::decode(llrs, pci, freq / 1e6, &tx) {
+                            let _ = tx.send(msg);
+                            decoded = true;
+                            break;
+                        }
+                    }
+                    cfo += cfo_step_hz;
+                }
+
+
+
+                if !decoded {
+                    let _ = tx.send(AppMessage::Log("Failed to decode PBCH across all CFOs and Phases.".into()));
+                }
+                break;
             }
         } else {
             if !is_sweep {
@@ -566,8 +765,11 @@ struct ScannerApp {
     time_cfar_input: String,
     freq_cfar_input: String,
     target_input: String,
+    /// Single CFO to apply when capturing constellation / decoding (kHz)
+    cfo_khz: String,
 
     mib_stats: Option<(f64, u16, String, u32, u8, String)>, 
+    constellation_points: Vec<[f64; 2]>,
     
     is_scanning: bool,
     logs: Vec<String>,
@@ -593,13 +795,13 @@ impl ScannerApp {
             time_cfar_input: "100".to_string(),
             freq_cfar_input: "2.0".to_string(),
             target_input: "1815.0".to_string(),
-            
+            cfo_khz: "0".to_string(),
             mib_stats: None,
+            constellation_points: Vec::new(),
             is_scanning: false, 
             logs: Vec::new(),
             plot_noise: Vec::new(),
             plot_cells: Vec::new(),
-            
             stop_signal: Arc::new(AtomicBool::new(false)),
             rx, tx,
         }
@@ -612,6 +814,7 @@ impl eframe::App for ScannerApp {
             match msg {
                 AppMessage::Log(t) => self.logs.push(t),
                 AppMessage::SweepComplete => self.is_scanning = false,
+                AppMessage::ConstellationUpdate(pts) => self.constellation_points = pts,
                 AppMessage::PlotPoint { freq_mhz, magnitude, is_cell } => {
                     let point = [freq_mhz, magnitude as f64];
                     if is_cell { self.plot_cells.push(point); } 
@@ -661,8 +864,33 @@ impl eframe::App for ScannerApp {
                     
                 } else {
                     ui.heading("Deep Cell Analyzer");
-                    ui.label("Enter Target Frequency (MHz) or EARFCN:");
+                    ui.label("Target Frequency (MHz) or EARFCN:");
                     ui.text_edit_singleline(&mut self.target_input);
+                    ui.add_space(8.0);
+                    ui.label("Carrier Frequency Offset (kHz):");
+                    ui.horizontal(|ui| {
+                        // Decrement button
+                        if ui.small_button("−1").clicked() {
+                            let v = self.cfo_khz.parse::<f32>().unwrap_or(0.0) - 1.0;
+                            self.cfo_khz = format!("{:.1}", v);
+                        }
+                        if ui.small_button("−0.1").clicked() {
+                            let v = self.cfo_khz.parse::<f32>().unwrap_or(0.0) - 0.1;
+                            self.cfo_khz = format!("{:.1}", v);
+                        }
+                        ui.add(egui::TextEdit::singleline(&mut self.cfo_khz).desired_width(55.0));
+                        if ui.small_button("+0.1").clicked() {
+                            let v = self.cfo_khz.parse::<f32>().unwrap_or(0.0) + 0.1;
+                            self.cfo_khz = format!("{:.1}", v);
+                        }
+                        if ui.small_button("+1").clicked() {
+                            let v = self.cfo_khz.parse::<f32>().unwrap_or(0.0) + 1.0;
+                            self.cfo_khz = format!("{:.1}", v);
+                        }
+                    });
+                    ui.label(egui::RichText::new(
+                        "ℹ️  Adjust CFO until constellation clusters\n   at ±0.71 on both I and Q axes."
+                    ).small().weak());
                 }
             });
             
@@ -677,6 +905,7 @@ impl eframe::App for ScannerApp {
                     self.plot_cells.clear();
                     self.plot_noise.clear();
                     self.mib_stats = None;
+                    self.constellation_points.clear();
                     
                     let cfg = ScannerConfig {
                         squelch: self.squelch_input.parse().unwrap_or(15000.0),
@@ -700,9 +929,11 @@ impl eframe::App for ScannerApp {
                         ScanMode::TargetCell(target_hz)
                     };
 
+                    let cfo_hz = self.cfo_khz.parse::<f32>().unwrap_or(0.0) * 1000.0;
                     let stop_clone = Arc::clone(&self.stop_signal);
                     let tx_clone = self.tx.clone();
-                    thread::spawn(move || run_sdr_thread(mode, cfg, tx_clone, stop_clone));
+                    thread::spawn(move || run_sdr_thread(mode, cfg, tx_clone, stop_clone, cfo_hz, cfo_hz, 1000.0));
+
                 }
             } else {
                 if ui.button("⏹ Stop").clicked() { 
@@ -723,25 +954,59 @@ impl eframe::App for ScannerApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.active_tab == UiTab::CellAnalyzer {
-                ui.heading("Master Information Block (MIB) Data");
-                ui.separator();
-                
-                if let Some((freq, pci, bw, sfn, ant, phich)) = &self.mib_stats {
-                    ui.label(format!("Frequency: {:.2} MHz", freq));
-                    ui.label(format!("Physical Cell ID: {}", pci));
-                    ui.add_space(10.0);
-                    
-                    egui::Grid::new("mib_grid").striped(true).spacing([40.0, 8.0]).show(ui, |ui| {
-                        ui.label("System Bandwidth:"); ui.strong(bw); ui.end_row();
-                        ui.label("System Frame Number (SFN):"); ui.strong(sfn.to_string()); ui.end_row();
-                        ui.label("Antenna Ports:"); ui.strong(ant.to_string()); ui.end_row();
-                        ui.label("PHICH Config:"); ui.strong(phich); ui.end_row();
-                    });
-                } else if self.is_scanning {
-                    ui.label("Synchronizing and Decoding PBCH... Please wait.");
-                } else {
-                    ui.label("Enter a frequency/EARFCN and click Decode.");
-                }
+                // ── Two-column layout: MIB info left | QPSK constellation right ──
+                ui.columns(2, |cols| {
+                    // ── Left: MIB data ──
+                    let ui = &mut cols[0];
+                    ui.heading("Master Information Block (MIB)");
+                    ui.separator();
+                    if let Some((freq, pci, bw, sfn, ant, phich)) = &self.mib_stats {
+                        ui.label(format!("Frequency : {:.4} MHz", freq));
+                        ui.label(format!("Physical Cell ID : {}", pci));
+                        ui.add_space(8.0);
+                        egui::Grid::new("mib_grid").striped(true).spacing([30.0, 8.0]).show(ui, |ui| {
+                            ui.label("Bandwidth:");  ui.strong(bw);              ui.end_row();
+                            ui.label("SFN:");        ui.strong(sfn.to_string()); ui.end_row();
+                            ui.label("Antennas:");   ui.strong(ant.to_string()); ui.end_row();
+                            ui.label("PHICH:");      ui.strong(phich);           ui.end_row();
+                        });
+                    } else if self.is_scanning {
+                        ui.label("⏳ Synchronizing and decoding PBCH…");
+                    } else {
+                        ui.label("Enter a frequency / EARFCN and click ▶ Decode MIB.");
+                    }
+
+                    // ── Right: QPSK constellation ──
+                    let ui = &mut cols[1];
+                    ui.heading("QPSK Constellation");
+                    ui.separator();
+                    let n_pts = self.constellation_points.len();
+                    if n_pts == 0 {
+                        ui.label("(constellation appears here after decoding)");
+                    }
+                    let const_pts = PlotPoints::new(self.constellation_points.clone());
+                    // Ideal QPSK corners at ±1/√2
+                    let r = std::f64::consts::FRAC_1_SQRT_2;
+                    let ideal_pts = PlotPoints::new(vec![
+                        [ r,  r], [-r,  r], [-r, -r], [ r, -r],
+                    ]);
+                    Plot::new("const_plot")
+                        .data_aspect(1.0)
+                        .x_axis_label("I (Re)")
+                        .y_axis_label("Q (Im)")
+                        .legend(Legend::default())
+                        .show(ui, |plot_ui| {
+                            plot_ui.hline(egui_plot::HLine::new("Q=0", 0.0)
+                                .color(egui::Color32::DARK_GRAY).width(1.0));
+                            plot_ui.vline(egui_plot::VLine::new("I=0", 0.0)
+                                .color(egui::Color32::DARK_GRAY).width(1.0));
+                            plot_ui.points(Points::new("Rx Symbols", const_pts)
+                                .color(egui::Color32::from_rgb(30, 160, 255)).radius(2.5));
+                            plot_ui.points(Points::new("Ideal QPSK", ideal_pts)
+                                .color(egui::Color32::from_rgb(255, 70, 70)).radius(7.0)
+                                .shape(egui_plot::MarkerShape::Cross));
+                        });
+                });
             } else {
                 let noise_pts = PlotPoints::new(self.plot_noise.clone());
                 let cell_pts = PlotPoints::new(self.plot_cells.clone());
@@ -761,7 +1026,7 @@ impl eframe::App for ScannerApp {
 
 fn main() -> eframe::Result<()> {
     eframe::run_native("LTE Analyzer", eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1050.0, 650.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1200.0, 700.0]),
         ..Default::default()
     }, Box::new(|cc| Ok(Box::new(ScannerApp::new(cc)))))
 }
