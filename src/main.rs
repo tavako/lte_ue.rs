@@ -6,7 +6,9 @@ use std::thread;
 use std::time::Duration;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use uhd::{StreamArgs, StreamCommand, StreamCommandType, StreamTime, TuneRequest, Usrp};
-
+mod scrambling;
+mod mib;
+mod fec;
 // ==============================================================================
 // 1. CONFIGURATION & MESSAGING MODULE
 // ==============================================================================
@@ -38,6 +40,85 @@ pub enum AppMessage {
         freq_mhz: f64, pci: u16, bandwidth: String, sfn: u32, antennas: u8, phich: String 
     },
     SweepComplete,
+}
+pub mod pbch_decoder {
+    use super::*;
+
+    /// Takes the raw Soft Bits (LLRs) from the SDR, descrambles them, runs them 
+    /// through the FEC, and parses the final MIB payload.
+    pub fn decode(pbch_llrs: Vec<f32>, pci: u16, freq_mhz: f64, tx: &Sender<AppMessage>) -> Option<AppMessage> {
+        
+        let mut gold_seq = scrambling::GoldSequence::new(pci as u32);
+        
+        // Generate the full 1920-bit scrambling sequence for the 40ms PBCH cycle
+        let mut full_scrambling = Vec::with_capacity(1920);
+        for _ in 0..1920 {
+            full_scrambling.push(gold_seq.next_bit());
+        }
+
+        let _ = tx.send(AppMessage::Log(format!("Attempting PBCH Decode for PCI: {}", pci)));
+
+        // Blind decode the 4 possible 10ms phases within the 40ms cycle
+        for phase in 0..4 {
+            let mut trial_llrs = pbch_llrs.clone();
+            
+            // 1. Descramble using the specific phase offset
+            let offset = phase * 480;
+            for (i, llr) in trial_llrs.iter_mut().enumerate() {
+                if full_scrambling[offset + i] == 1 {
+                    *llr = -(*llr);
+                }
+            }
+
+            // 2. Rate Dematching
+            let dematched_llrs = fec::rate_dematch_pbch(&trial_llrs);
+
+            // 3. Viterbi Decode
+            let mib_bytes = match fec::viterbi_decode(&dematched_llrs) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let _ = tx.send(AppMessage::Log(format!("  [Phase {}] Viterbi failed: {}", phase, e)));
+                    continue;
+                }
+            };
+
+            // 4. Check CRC and get Antenna Mask
+            let (mib_payload, antennas) = match fec::check_pbch_crc(&mib_bytes) {
+                Some(res) => res,
+                None => {
+                    let _ = tx.send(AppMessage::Log(format!("  [Phase {}] CRC Check Failed. Data corrupt.", phase)));
+                    continue;
+                }
+            };
+
+            // 5. Parse the ASN.1 Payload
+            let mib_data = match mib::parse(&mib_payload) {
+                Ok(data) => data,
+                Err(e) => {
+                    let _ = tx.send(AppMessage::Log(format!("  [Phase {}] ASN.1 Parse Failed: {}", phase, e)));
+                    continue;
+                }
+            };
+
+            let _ = tx.send(AppMessage::Log(format!("  [Phase {}] SUCCESS!", phase)));
+
+            // We found the correct phase! SFN is the base SFN (from MIB) + the decoded phase
+            let exact_sfn = mib_data.sfn + phase as u32;
+
+            // Return the clean data to the UI Thread
+            return Some(AppMessage::MibDecoded {
+                freq_mhz,
+                pci,
+                bandwidth: format!("{:.1} MHz ({} PRB)", mib_data.bandwidth_mhz, mib_data.bandwidth_prb),
+                sfn: exact_sfn,
+                antennas,
+                phich: format!("{}, Res: {}", mib_data.phich_duration, mib_data.phich_resource),
+            });
+        }
+
+        let _ = tx.send(AppMessage::Log("All 4 PBCH phases failed to decode.".into()));
+        None // All 4 phases failed
+    }
 }
 
 // ==============================================================================
@@ -255,15 +336,17 @@ pub mod lte {
     }
 
     /// Extracts PBCH subcarriers and calculates Soft Bits (LLRs) for MIB decoding
-    pub fn extract_pbch_llrs(rx_buffer: &[Complex32], pss_index: usize) -> Option<Vec<f32>> {
+    pub fn extract_pbch_llrs(rx_buffer: &[Complex32], pss_index: usize, pci: u16) -> Option<Vec<f32>> {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
-        let mut pbch_llrs = Vec::with_capacity(4 * 72 * 2);
+        // 240 PBCH subcarriers * 2 (QPSK) = 480 soft bits
+        let mut pbch_llrs = Vec::with_capacity(480);
 
         let cp_len = 9;
         let mut current_idx = pss_index + FFT_SIZE; // PBCH starts exactly after PSS
+        let v_shift = (pci % 3) as usize;
 
-        for _symbol in 0..4 {
+        for symbol in 0..4 {
             current_idx += cp_len; // Skip CP
             if current_idx + FFT_SIZE > rx_buffer.len() { return None; }
 
@@ -274,7 +357,11 @@ pub mod lte {
             for i in (FFT_SIZE - 36)..FFT_SIZE { extracted.push(sym_buf[i]); }
             for i in 1..=36 { extracted.push(sym_buf[i]); }
 
-            for sc in extracted {
+            for (k, sc) in extracted.iter().enumerate() {
+                // Skip CRS on symbols 0 and 1
+                if (symbol == 0 || symbol == 1) && (k % 3 == v_shift) {
+                    continue;
+                }
                 pbch_llrs.push(sc.re); 
                 pbch_llrs.push(sc.im);
             }
@@ -382,18 +469,19 @@ fn run_sdr_thread(
 
             // If we are in Deep Analyzer Mode, decode PBCH immediately and break
             if !is_sweep {
-                if let Some(_llrs) = lte::extract_pbch_llrs(&rx_buffer, pss_peak_index) {
-                    // [FEC DECODER BOUNDARY] 
-                    let _ = tx.send(AppMessage::MibDecoded {
-                        freq_mhz: freq / 1e6,
-                        pci,
-                        bandwidth: "10.0 MHz (50 PRB)".to_string(), // Placeholder for successful decode
-                        sfn: 1024,
-                        antennas: 2,
-                        phich: "Normal".to_string()
-                    });
+                if let Some(llrs) = lte::extract_pbch_llrs(&rx_buffer, pss_peak_index, pci) {
+                    // --- Call the new PBCH Pipeline ---
+                    if let Some(msg) = pbch_decoder::decode(llrs, pci, freq / 1e6, &tx) {
+                        let _ = tx.send(msg);
+                    }
+                } else {
+                    let _ = tx.send(AppMessage::Log("Failed to extract PBCH subcarriers (buffer too short).".into()));
                 }
                 break; // Stop after analyzing the target cell
+            }
+        } else {
+            if !is_sweep {
+                let _ = tx.send(AppMessage::Log(format!("No PSS peak exceeded squelch. Max magnitude was {:.2}", highest_magnitude)));
             }
         }
 
