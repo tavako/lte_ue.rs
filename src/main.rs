@@ -37,6 +37,7 @@ pub enum AppMessage {
     MibDecoded { 
         freq_mhz: f64, pci: u16, bandwidth: String, sfn: u32, antennas: u8, phich: String 
     },
+    PbchConstellation(Vec<[f64; 2]>),
     SweepComplete,
 }
 
@@ -116,6 +117,38 @@ pub mod dsp {
         } else {
             None
         }
+    }
+
+    // --- FIX 2: Carrier Frequency Offset (CFO) Estimation & Correction ---
+    pub fn correct_cfo(rx_buffer: &mut [Complex32], pss_index: usize) -> f32 {
+        let mut phase_sum = Complex32::new(0.0, 0.0);
+        let fft_size = 128;
+        
+        // The CP of the first PBCH symbol is 10 samples long. 
+        // PBCH starts exactly after the 128 samples of PSS.
+        let pbch_cp_start = pss_index + fft_size; 
+        
+        for i in 0..10 {
+            if pbch_cp_start + fft_size + i < rx_buffer.len() {
+                let delayed = rx_buffer[pbch_cp_start + i];
+                let advanced = rx_buffer[pbch_cp_start + fft_size + i];
+                // Multiply advanced by conjugate of delayed to find phase diff
+                phase_sum += advanced * delayed.conj();
+            }
+        }
+
+        // Calculate phase drift per sample
+        let phase_drift_per_symbol = phase_sum.arg(); 
+        let phase_drift_per_sample = phase_drift_per_symbol / (fft_size as f32);
+
+        // Apply reverse rotation to the entire buffer
+        for (n, sample) in rx_buffer.iter_mut().enumerate() {
+            let phase_correction = -phase_drift_per_sample * (n as f32);
+            let rot = Complex32::new(phase_correction.cos(), phase_correction.sin());
+            *sample = *sample * rot;
+        }
+
+        phase_drift_per_sample
     }
 }
 
@@ -254,35 +287,35 @@ pub mod lte {
         (best_n_id_1 as u16, max_corr)
     }
 
-    /// Extracts PBCH subcarriers and calculates Soft Bits (LLRs) for MIB decoding
-    pub fn extract_pbch_llrs(rx_buffer: &[Complex32], pss_index: usize) -> Option<Vec<f32>> {
+    /// Extracts raw PBCH subcarriers (I/Q symbols) for Constellation plotting
+    pub fn extract_pbch_symbols(rx_buffer: &[Complex32], pss_index: usize) -> Option<Vec<Complex32>> {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
-        let mut pbch_llrs = Vec::with_capacity(4 * 72 * 2);
+        let mut pbch_symbols = Vec::with_capacity(4 * 72);
 
-        let cp_len = 9;
         let mut current_idx = pss_index + FFT_SIZE; // PBCH starts exactly after PSS
+        
+        // --- FIX 1: Timing Advance ---
+        let timing_advance = 2; 
 
-        for _symbol in 0..4 {
-            current_idx += cp_len; // Skip CP
-            if current_idx + FFT_SIZE > rx_buffer.len() { return None; }
+        for symbol in 0..4 {
+            let cp_len = if symbol == 0 { 10 } else { 9 };
+            current_idx += cp_len; 
+            
+            let window_start = current_idx.saturating_sub(timing_advance);
 
-            let mut sym_buf = rx_buffer[current_idx..current_idx + FFT_SIZE].to_vec();
+            if window_start + FFT_SIZE > rx_buffer.len() { return None; }
+
+            let mut sym_buf = rx_buffer[window_start..window_start + FFT_SIZE].to_vec();
             fft.process(&mut sym_buf);
 
-            let mut extracted = Vec::with_capacity(72);
-            for i in (FFT_SIZE - 36)..FFT_SIZE { extracted.push(sym_buf[i]); }
-            for i in 1..=36 { extracted.push(sym_buf[i]); }
-
-            for sc in extracted {
-                pbch_llrs.push(sc.re); 
-                pbch_llrs.push(sc.im);
-            }
+            for i in (FFT_SIZE - 36)..FFT_SIZE { pbch_symbols.push(sym_buf[i]); }
+            for i in 1..=36 { pbch_symbols.push(sym_buf[i]); }
 
             current_idx += FFT_SIZE;
         }
 
-        Some(pbch_llrs)
+        Some(pbch_symbols)
     }
 }
 
@@ -329,7 +362,6 @@ fn run_sdr_thread(
 
     let _ = tx.send(AppMessage::Log(format!("Starting scan targeting {} frequencies...", freqs.len())));
 
-    // State trackers for Frequency-Domain CFAR (Window of 3)
     let mut prev_sweep: Option<(f64, String, u16, u16, usize, f32, bool)> = None;
     let mut curr_sweep: Option<(f64, String, u16, u16, usize, f32, bool)> = None;
 
@@ -382,22 +414,31 @@ fn run_sdr_thread(
 
             // If we are in Deep Analyzer Mode, decode PBCH immediately and break
             if !is_sweep {
-                if let Some(_llrs) = lte::extract_pbch_llrs(&rx_buffer, pss_peak_index) {
-                    // [FEC DECODER BOUNDARY] 
+                // --- FIX 2: Apply CFO Correction to the buffer in-place ---
+                let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index);
+                let _ = tx.send(AppMessage::Log(format!("[+] Applied CFO Correction. Phase drift: {:.4} rad/sample", drift)));
+
+                if let Some(symbols) = lte::extract_pbch_symbols(&rx_buffer, pss_peak_index) {
+                    
+                    let const_pts: Vec<[f64; 2]> = symbols.iter()
+                        .map(|c| [c.re as f64, c.im as f64])
+                        .collect();
+                    
+                    let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+
                     let _ = tx.send(AppMessage::MibDecoded {
                         freq_mhz: freq / 1e6,
                         pci,
-                        bandwidth: "10.0 MHz (50 PRB)".to_string(), // Placeholder for successful decode
-                        sfn: 1024,
-                        antennas: 2,
-                        phich: "Normal".to_string()
+                        bandwidth: "Pending Decode...".to_string(), 
+                        sfn: 0,
+                        antennas: 4, 
+                        phich: "Pending".to_string()
                     });
                 }
                 break; // Stop after analyzing the target cell
             }
         }
 
-        // --- SWEEP MODE LOGIC: 1-Step CFAR Delay Plotting ---
         if is_sweep {
             let next_sweep = (freq / 1e6, label.clone(), pci, final_n_id_1, best_root_idx, highest_magnitude, cell_found);
 
@@ -430,7 +471,6 @@ fn run_sdr_thread(
         }
     }
 
-    // Flush the final sweep frequency
     if is_sweep {
         if let Some(curr) = curr_sweep {
             let mut is_local_max = true;
@@ -468,8 +508,6 @@ enum UiSweepMode { Earfcn, Continuous }
 struct ScannerApp {
     active_tab: UiTab,
     sweep_mode: UiSweepMode,
-    
-    // Inputs
     earfcn_input: String,
     cont_start: String,
     cont_end: String,
@@ -478,14 +516,12 @@ struct ScannerApp {
     time_cfar_input: String,
     freq_cfar_input: String,
     target_input: String,
-
     mib_stats: Option<(f64, u16, String, u32, u8, String)>, 
-    
     is_scanning: bool,
     logs: Vec<String>,
     plot_noise: Vec<[f64; 2]>,
     plot_cells: Vec<[f64; 2]>,
-    
+    plot_constellation: Vec<[f64; 2]>,
     stop_signal: Arc<AtomicBool>,
     rx: Receiver<AppMessage>,
     tx: Sender<AppMessage>,
@@ -505,13 +541,12 @@ impl ScannerApp {
             time_cfar_input: "100".to_string(),
             freq_cfar_input: "2.0".to_string(),
             target_input: "1815.0".to_string(),
-            
             mib_stats: None,
             is_scanning: false, 
             logs: Vec::new(),
             plot_noise: Vec::new(),
             plot_cells: Vec::new(),
-            
+            plot_constellation: Vec::new(),
             stop_signal: Arc::new(AtomicBool::new(false)),
             rx, tx,
         }
@@ -528,6 +563,10 @@ impl eframe::App for ScannerApp {
                     let point = [freq_mhz, magnitude as f64];
                     if is_cell { self.plot_cells.push(point); } 
                     else { self.plot_noise.push(point); }
+                },
+                AppMessage::PbchConstellation(pts) => {
+                    self.plot_constellation = pts;
+                    self.logs.push("[+] Extracted Raw PBCH I/Q Symbols".to_string());
                 },
                 AppMessage::MibDecoded { freq_mhz, pci, bandwidth, sfn, antennas, phich } => {
                     self.mib_stats = Some((freq_mhz, pci, bandwidth, sfn, antennas, phich));
@@ -588,6 +627,7 @@ impl eframe::App for ScannerApp {
                     self.logs.clear();
                     self.plot_cells.clear();
                     self.plot_noise.clear();
+                    self.plot_constellation.clear();
                     self.mib_stats = None;
                     
                     let cfg = ScannerConfig {
@@ -649,6 +689,24 @@ impl eframe::App for ScannerApp {
                         ui.label("Antenna Ports:"); ui.strong(ant.to_string()); ui.end_row();
                         ui.label("PHICH Config:"); ui.strong(phich); ui.end_row();
                     });
+
+                    ui.add_space(20.0);
+                    ui.separator();
+                    ui.heading("PBCH Constellation (Raw Subcarriers)");
+                    
+                    Plot::new("constellation_plot")
+                        .data_aspect(1.0)
+                        .x_axis_label("In-Phase (I)")
+                        .y_axis_label("Quadrature (Q)")
+                        .show(ui, |plot_ui| {
+                            let pts = PlotPoints::new(self.plot_constellation.clone());
+                            plot_ui.points(
+                                Points::new("PBCH Symbols", pts)
+                                    .color(egui::Color32::from_rgb(0, 200, 255))
+                                    .radius(3.0)
+                            );
+                        });
+
                 } else if self.is_scanning {
                     ui.label("Synchronizing and Decoding PBCH... Please wait.");
                 } else {
