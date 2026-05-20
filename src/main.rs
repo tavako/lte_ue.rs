@@ -18,6 +18,11 @@ pub mod config {
     pub const FFT_SIZE: usize = 128;
     pub const SSS_GROUPS: usize = 168;
     pub const SAMPLE_RATE: f64 = 1.92e6;
+
+    // --- FIX: Center Offset ---
+    // Offset the hardware LO by 250 kHz to prevent DC leakage from corrupting
+    // the exact center subcarriers (DC null, PSS, SSS) of the LTE signal.
+    pub const LO_OFFSET: f64 = 250_000.0;
 }
 
 #[derive(Clone)]
@@ -97,6 +102,18 @@ pub mod dsp {
         freq_domain
     }
 
+    // --- FIX 3: LO Offset Compensation ---
+    // Digitally rotates the samples to compensate for the hardware LO offset,
+    // shifting the signal of interest back to 0 Hz baseband.
+    pub fn compensate_lo_offset(rx_buffer: &mut [Complex32], offset_hz: f64, sample_rate: f64) {
+        let phase_per_sample = 2.0 * std::f64::consts::PI * offset_hz / sample_rate;
+        for (i, sample) in rx_buffer.iter_mut().enumerate() {
+            let phase = (i as f64) * phase_per_sample;
+            let rot = Complex32::new(phase.cos() as f32, phase.sin() as f32);
+            *sample = *sample * rot;
+        }
+    }
+
     pub fn find_pss_peak(
         rx_samples: &[Complex32],
         ref_signal: &[Complex32],
@@ -140,29 +157,24 @@ pub mod dsp {
         }
     }
 
-    // --- FIX 2: Carrier Frequency Offset (CFO) Estimation & Correction ---
+    // Carrier Frequency Offset (CFO) Estimation & Correction
     pub fn correct_cfo(rx_buffer: &mut [Complex32], pss_index: usize) -> f32 {
         let mut phase_sum = Complex32::new(0.0, 0.0);
         let fft_size = 128;
 
-        // The CP of the first PBCH symbol is 10 samples long.
-        // PBCH starts exactly after the 128 samples of PSS.
         let pbch_cp_start = pss_index + fft_size;
 
         for i in 0..10 {
             if pbch_cp_start + fft_size + i < rx_buffer.len() {
                 let delayed = rx_buffer[pbch_cp_start + i];
                 let advanced = rx_buffer[pbch_cp_start + fft_size + i];
-                // Multiply advanced by conjugate of delayed to find phase diff
                 phase_sum += advanced * delayed.conj();
             }
         }
 
-        // Calculate phase drift per sample
         let phase_drift_per_symbol = phase_sum.arg();
         let phase_drift_per_sample = phase_drift_per_symbol / (fft_size as f32);
 
-        // Apply reverse rotation to the entire buffer
         for (n, sample) in rx_buffer.iter_mut().enumerate() {
             let phase_correction = -phase_drift_per_sample * (n as f32);
             let rot = Complex32::new(phase_correction.cos(), phase_correction.sin());
@@ -344,7 +356,6 @@ pub mod lte {
         (best_n_id_1 as u16, max_corr)
     }
 
-    /// Extracts raw PBCH subcarriers (I/Q symbols) for Constellation plotting
     pub fn extract_pbch_symbols(
         rx_buffer: &[Complex32],
         pss_index: usize,
@@ -355,7 +366,6 @@ pub mod lte {
 
         let mut current_idx = pss_index + FFT_SIZE; // PBCH starts exactly after PSS
 
-        // --- FIX 1: Timing Advance ---
         let timing_advance = 2;
 
         for symbol in 0..4 {
@@ -411,6 +421,12 @@ fn run_sdr_thread(
     let _ = tx.send(AppMessage::Log(
         "Pre-computing Reference Waveforms...".to_string(),
     ));
+
+    let _ = tx.send(AppMessage::Log(format!(
+        "DC Leakage Mitigation: Hardware LO is offset by {} kHz.",
+        config::LO_OFFSET / 1000.0
+    )));
+
     let pss_refs: Vec<_> = config::PSS_ROOTS
         .iter()
         .map(|&u| dsp::generate_time_domain_pss(u, config::FFT_SIZE))
@@ -455,7 +471,9 @@ fn run_sdr_thread(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        usrp.set_rx_frequency(&TuneRequest::with_frequency(freq), 0)
+
+        // --- HARDWARE TUNE: Apply +LO_OFFSET to offset the physical LO frequency ---
+        usrp.set_rx_frequency(&TuneRequest::with_frequency(freq + config::LO_OFFSET), 0)
             .unwrap();
         thread::sleep(Duration::from_millis(50));
 
@@ -475,6 +493,9 @@ fn run_sdr_thread(
             }
             r += c;
         }
+
+        // --- SOFTWARE COMPENSATE: Rotate samples to bring LTE signal back to 0 Hz baseband ---
+        dsp::compensate_lo_offset(&mut rx_buffer, config::LO_OFFSET, config::SAMPLE_RATE);
 
         let mut cell_found = false;
         let mut highest_magnitude = 0.0;
@@ -515,9 +536,7 @@ fn run_sdr_thread(
             final_n_id_1 = n_id_1;
             pci = 3 * n_id_1 + (best_root_idx as u16);
 
-            // If we are in Deep Analyzer Mode, decode PBCH immediately and break
             if !is_sweep {
-                // --- FIX 2: Apply CFO Correction to the buffer in-place ---
                 let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index);
                 let _ = tx.send(AppMessage::Log(format!(
                     "[+] Applied CFO Correction. Phase drift: {:.4} rad/sample",
@@ -539,7 +558,7 @@ fn run_sdr_thread(
                         phich: "Pending".to_string(),
                     });
                 }
-                break; // Stop after analyzing the target cell
+                break;
             }
         }
 
