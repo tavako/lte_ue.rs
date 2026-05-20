@@ -1,10 +1,13 @@
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui;
 use egui_plot::{Legend, Plot, PlotPoints, Points};
 use num_complex::Complex32;
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::Duration;
-use crossbeam_channel::{unbounded, Receiver, Sender};
 use uhd::{StreamArgs, StreamCommand, StreamCommandType, StreamTime, TuneRequest, Usrp};
 
 // ==============================================================================
@@ -20,8 +23,12 @@ pub mod config {
 #[derive(Clone)]
 pub enum ScanMode {
     EarfcnList(Vec<u32>),
-    Continuous { start_mhz: f64, end_mhz: f64, step_mhz: f64 },
-    TargetCell(f64), 
+    Continuous {
+        start_mhz: f64,
+        end_mhz: f64,
+        step_mhz: f64,
+    },
+    TargetCell(f64),
 }
 
 #[derive(Clone)]
@@ -33,9 +40,18 @@ pub struct ScannerConfig {
 
 pub enum AppMessage {
     Log(String),
-    PlotPoint { freq_mhz: f64, magnitude: f32, is_cell: bool },
-    MibDecoded { 
-        freq_mhz: f64, pci: u16, bandwidth: String, sfn: u32, antennas: u8, phich: String 
+    PlotPoint {
+        freq_mhz: f64,
+        magnitude: f32,
+        is_cell: bool,
+    },
+    MibDecoded {
+        freq_mhz: f64,
+        pci: u16,
+        bandwidth: String,
+        sfn: u32,
+        antennas: u8,
+        phich: String,
     },
     PbchConstellation(Vec<[f64; 2]>),
     SweepComplete,
@@ -46,21 +62,21 @@ pub enum AppMessage {
 // ==============================================================================
 pub mod dsp {
     use super::*;
-    use std::f32::consts::PI;
     use rustfft::FftPlanner;
+    use std::f32::consts::PI;
 
     pub fn earfcn_to_freq(earfcn: u32) -> Option<f64> {
         let freq_mhz = match earfcn {
-            0..=599       => Some(2110.0 + 0.1 * (earfcn - 0) as f64),      
-            600..=1199    => Some(1930.0 + 0.1 * (earfcn - 600) as f64),    
-            1200..=1949   => Some(1805.0 + 0.1 * (earfcn - 1200) as f64),   
-            1950..=2399   => Some(2110.0 + 0.1 * (earfcn - 1950) as f64),   
-            2750..=3449   => Some(2620.0 + 0.1 * (earfcn - 2750) as f64),   
-            6150..=6449   => Some(791.0  + 0.1 * (earfcn - 6150) as f64),   
-            9210..=9659   => Some(758.0  + 0.1 * (earfcn - 9210) as f64),   
+            0..=599 => Some(2110.0 + 0.1 * (earfcn - 0) as f64),
+            600..=1199 => Some(1930.0 + 0.1 * (earfcn - 600) as f64),
+            1200..=1949 => Some(1805.0 + 0.1 * (earfcn - 1200) as f64),
+            1950..=2399 => Some(2110.0 + 0.1 * (earfcn - 1950) as f64),
+            2750..=3449 => Some(2620.0 + 0.1 * (earfcn - 2750) as f64),
+            6150..=6449 => Some(791.0 + 0.1 * (earfcn - 6150) as f64),
+            9210..=9659 => Some(758.0 + 0.1 * (earfcn - 9210) as f64),
             _ => None,
         };
-        freq_mhz.map(|f| f * 1e6) 
+        freq_mhz.map(|f| f * 1e6)
     }
 
     pub fn generate_time_domain_pss(u: usize, fft_size: usize) -> Vec<Complex32> {
@@ -71,16 +87,21 @@ pub mod dsp {
         }
         for n in 31..=61 {
             let phase = -PI * (u as f32) * ((n + 1) as f32) * ((n + 2) as f32) / 63.0;
-            freq_domain[n - 30] = Complex32::new(phase.cos(), phase.sin()); 
+            freq_domain[n - 30] = Complex32::new(phase.cos(), phase.sin());
         }
         let mut planner = FftPlanner::new();
         planner.plan_fft_inverse(fft_size).process(&mut freq_domain);
-        freq_domain.iter_mut().for_each(|c| *c = *c / (fft_size as f32).sqrt());
+        freq_domain
+            .iter_mut()
+            .for_each(|c| *c = *c / (fft_size as f32).sqrt());
         freq_domain
     }
 
     pub fn find_pss_peak(
-        rx_samples: &[Complex32], ref_signal: &[Complex32], threshold: f32, window: usize
+        rx_samples: &[Complex32],
+        ref_signal: &[Complex32],
+        threshold: f32,
+        window: usize,
     ) -> Option<(usize, f32)> {
         let mut correlations = Vec::with_capacity(rx_samples.len() - ref_signal.len());
         let mut max_corr = 0.0;
@@ -89,7 +110,7 @@ pub mod dsp {
         for i in 0..(rx_samples.len() - ref_signal.len()) {
             let mut corr = Complex32::new(0.0, 0.0);
             for j in 0..ref_signal.len() {
-                corr += rx_samples[i + j] * ref_signal[j].conj(); 
+                corr += rx_samples[i + j] * ref_signal[j].conj();
             }
             let magnitude = corr.norm();
             correlations.push(magnitude);
@@ -123,11 +144,11 @@ pub mod dsp {
     pub fn correct_cfo(rx_buffer: &mut [Complex32], pss_index: usize) -> f32 {
         let mut phase_sum = Complex32::new(0.0, 0.0);
         let fft_size = 128;
-        
-        // The CP of the first PBCH symbol is 10 samples long. 
+
+        // The CP of the first PBCH symbol is 10 samples long.
         // PBCH starts exactly after the 128 samples of PSS.
-        let pbch_cp_start = pss_index + fft_size; 
-        
+        let pbch_cp_start = pss_index + fft_size;
+
         for i in 0..10 {
             if pbch_cp_start + fft_size + i < rx_buffer.len() {
                 let delayed = rx_buffer[pbch_cp_start + i];
@@ -138,7 +159,7 @@ pub mod dsp {
         }
 
         // Calculate phase drift per sample
-        let phase_drift_per_symbol = phase_sum.arg(); 
+        let phase_drift_per_symbol = phase_sum.arg();
         let phase_drift_per_sample = phase_drift_per_symbol / (fft_size as f32);
 
         // Apply reverse rotation to the entire buffer
@@ -157,19 +178,28 @@ pub mod dsp {
 // ==============================================================================
 pub mod lte {
     use super::*;
+    use config::*;
     use rustfft::FftPlanner;
     use std::f32::consts::PI;
-    use config::*;
 
     pub fn precompute_sss() -> Vec<(Vec<Vec<Complex32>>, Vec<Vec<Complex32>>)> {
-        let mut x = vec![0; 31]; x[4] = 1;
-        for i in 0..26 { x[i + 5] = (x[i + 2] + x[i]) % 2; }
+        let mut x = vec![0; 31];
+        x[4] = 1;
+        for i in 0..26 {
+            x[i + 5] = (x[i + 2] + x[i]) % 2;
+        }
 
-        let mut c = vec![0; 31]; c[4] = 1;
-        for i in 0..26 { c[i + 5] = (c[i + 3] + c[i]) % 2; }
+        let mut c = vec![0; 31];
+        c[4] = 1;
+        for i in 0..26 {
+            c[i + 5] = (c[i + 3] + c[i]) % 2;
+        }
 
-        let mut z = vec![0; 31]; z[4] = 1;
-        for i in 0..26 { z[i + 5] = (z[i + 4] + z[i + 2] + z[i + 1] + z[i]) % 2; }
+        let mut z = vec![0; 31];
+        z[4] = 1;
+        for i in 0..26 {
+            z[i + 5] = (z[i + 4] + z[i + 2] + z[i + 1] + z[i]) % 2;
+        }
 
         let s_bpsk: Vec<f32> = x.iter().map(|&v| if v == 0 { 1.0 } else { -1.0 }).collect();
         let c_bpsk: Vec<f32> = c.iter().map(|&v| if v == 0 { 1.0 } else { -1.0 }).collect();
@@ -199,10 +229,10 @@ pub mod lte {
                     let z0 = z_bpsk[(n + (m0 % 8)) % 31];
                     let z1 = z_bpsk[(n + (m1 % 8)) % 31];
 
-                    d_sf0[2 * n]     = Complex32::new(s0 * c0, 0.0);
+                    d_sf0[2 * n] = Complex32::new(s0 * c0, 0.0);
                     d_sf0[2 * n + 1] = Complex32::new(s1 * c1 * z0, 0.0);
 
-                    d_sf5[2 * n]     = Complex32::new(s1 * c0, 0.0);
+                    d_sf5[2 * n] = Complex32::new(s1 * c0, 0.0);
                     d_sf5[2 * n + 1] = Complex32::new(s0 * c1 * z1, 0.0);
                 }
                 sf0_seqs.push(d_sf0);
@@ -214,8 +244,10 @@ pub mod lte {
     }
 
     pub fn extract_sss(
-        rx_buffer: &[Complex32], pss_peak_index: usize, n_id_2: usize, 
-        sss_refs: &[(Vec<Vec<Complex32>>, Vec<Vec<Complex32>>)]
+        rx_buffer: &[Complex32],
+        pss_peak_index: usize,
+        n_id_2: usize,
+        sss_refs: &[(Vec<Vec<Complex32>>, Vec<Vec<Complex32>>)],
     ) -> (u16, f32) {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
@@ -227,11 +259,20 @@ pub mod lte {
         fft.process(&mut pss_buffer);
 
         let mut pss_rx = Vec::with_capacity(62);
-        for i in (FFT_SIZE - 31)..FFT_SIZE { pss_rx.push(pss_buffer[i]); }
-        for i in 1..=31 { pss_rx.push(pss_buffer[i]); }
+        for i in (FFT_SIZE - 31)..FFT_SIZE {
+            pss_rx.push(pss_buffer[i]);
+        }
+        for i in 1..=31 {
+            pss_rx.push(pss_buffer[i]);
+        }
 
         let mut pss_ideal = Vec::with_capacity(62);
-        let u = match n_id_2 { 0 => 25, 1 => 29, 2 => 34, _ => 25 };
+        let u = match n_id_2 {
+            0 => 25,
+            1 => 29,
+            2 => 34,
+            _ => 25,
+        };
         for n in 0..=30 {
             let phase = -PI * (u as f32) * (n as f32) * ((n + 1) as f32) / 63.0;
             pss_ideal.push(Complex32::new(phase.cos(), phase.sin()));
@@ -242,7 +283,9 @@ pub mod lte {
         }
 
         let mut h_est = Vec::with_capacity(62);
-        for n in 0..62 { h_est.push(pss_rx[n] * pss_ideal[n].conj()); }
+        for n in 0..62 {
+            h_est.push(pss_rx[n] * pss_ideal[n].conj());
+        }
 
         let cp_len = 9;
         let base_sss_start = pss_peak_index.saturating_sub(FFT_SIZE + cp_len);
@@ -252,31 +295,45 @@ pub mod lte {
 
         for offset in -2_isize..=2_isize {
             let sss_start_isize = base_sss_start as isize + offset;
-            if sss_start_isize < 0 { continue; } 
-            
+            if sss_start_isize < 0 {
+                continue;
+            }
+
             let sss_start = sss_start_isize as usize;
-            if sss_start + FFT_SIZE > rx_buffer.len() { continue; }
+            if sss_start + FFT_SIZE > rx_buffer.len() {
+                continue;
+            }
 
             let mut sss_buffer = rx_buffer[sss_start..sss_start + FFT_SIZE].to_vec();
             fft.process(&mut sss_buffer);
 
             let mut sss_rx = Vec::with_capacity(62);
-            for i in (FFT_SIZE - 31)..FFT_SIZE { sss_rx.push(sss_buffer[i]); }
-            for i in 1..=31 { sss_rx.push(sss_buffer[i]); }
+            for i in (FFT_SIZE - 31)..FFT_SIZE {
+                sss_rx.push(sss_buffer[i]);
+            }
+            for i in 1..=31 {
+                sss_rx.push(sss_buffer[i]);
+            }
 
             let mut sss_eq = Vec::with_capacity(62);
-            for n in 0..62 { sss_eq.push(sss_rx[n] * h_est[n].conj()); }
+            for n in 0..62 {
+                sss_eq.push(sss_rx[n] * h_est[n].conj());
+            }
 
             for n_id_1 in 0..SSS_GROUPS {
                 let mut corr_sf0 = Complex32::new(0.0, 0.0);
-                for n in 0..62 { corr_sf0 += sss_eq[n] * sf0_seqs[n_id_1][n]; }
-                if corr_sf0.re > max_corr { 
+                for n in 0..62 {
+                    corr_sf0 += sss_eq[n] * sf0_seqs[n_id_1][n];
+                }
+                if corr_sf0.re > max_corr {
                     max_corr = corr_sf0.re;
                     best_n_id_1 = n_id_1;
                 }
 
                 let mut corr_sf5 = Complex32::new(0.0, 0.0);
-                for n in 0..62 { corr_sf5 += sss_eq[n] * sf5_seqs[n_id_1][n]; }
+                for n in 0..62 {
+                    corr_sf5 += sss_eq[n] * sf5_seqs[n_id_1][n];
+                }
                 if corr_sf5.re > max_corr {
                     max_corr = corr_sf5.re;
                     best_n_id_1 = n_id_1;
@@ -288,29 +345,38 @@ pub mod lte {
     }
 
     /// Extracts raw PBCH subcarriers (I/Q symbols) for Constellation plotting
-    pub fn extract_pbch_symbols(rx_buffer: &[Complex32], pss_index: usize) -> Option<Vec<Complex32>> {
+    pub fn extract_pbch_symbols(
+        rx_buffer: &[Complex32],
+        pss_index: usize,
+    ) -> Option<Vec<Complex32>> {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
         let mut pbch_symbols = Vec::with_capacity(4 * 72);
 
         let mut current_idx = pss_index + FFT_SIZE; // PBCH starts exactly after PSS
-        
+
         // --- FIX 1: Timing Advance ---
-        let timing_advance = 2; 
+        let timing_advance = 2;
 
         for symbol in 0..4 {
             let cp_len = if symbol == 0 { 10 } else { 9 };
-            current_idx += cp_len; 
-            
+            current_idx += cp_len;
+
             let window_start = current_idx.saturating_sub(timing_advance);
 
-            if window_start + FFT_SIZE > rx_buffer.len() { return None; }
+            if window_start + FFT_SIZE > rx_buffer.len() {
+                return None;
+            }
 
             let mut sym_buf = rx_buffer[window_start..window_start + FFT_SIZE].to_vec();
             fft.process(&mut sym_buf);
 
-            for i in (FFT_SIZE - 36)..FFT_SIZE { pbch_symbols.push(sym_buf[i]); }
-            for i in 1..=36 { pbch_symbols.push(sym_buf[i]); }
+            for i in (FFT_SIZE - 36)..FFT_SIZE {
+                pbch_symbols.push(sym_buf[i]);
+            }
+            for i in 1..=36 {
+                pbch_symbols.push(sym_buf[i]);
+            }
 
             current_idx += FFT_SIZE;
         }
@@ -323,60 +389,90 @@ pub mod lte {
 // 4. HARDWARE / SDR THREAD MODULE
 // ==============================================================================
 fn run_sdr_thread(
-    mode: ScanMode, 
-    cfg: ScannerConfig, 
-    tx: Sender<AppMessage>, 
-    stop: Arc<AtomicBool>
+    mode: ScanMode,
+    cfg: ScannerConfig,
+    tx: Sender<AppMessage>,
+    stop: Arc<AtomicBool>,
 ) {
     let _ = tx.send(AppMessage::Log("Initializing USRP...".to_string()));
     let mut usrp = match Usrp::open("type=b200") {
-        Ok(u) => u, Err(_) => {
-            let _ = tx.send(AppMessage::Log("USRP Error. Is it plugged in?".to_string())); 
+        Ok(u) => u,
+        Err(_) => {
+            let _ = tx.send(AppMessage::Log("USRP Error. Is it plugged in?".to_string()));
             let _ = tx.send(AppMessage::SweepComplete);
             return;
         }
     };
-    
+
     usrp.set_rx_sample_rate(config::SAMPLE_RATE, 0).unwrap();
     usrp.set_rx_gain(50.0, 0, "").unwrap();
     usrp.set_rx_antenna("RX2", 0).unwrap();
 
-    let _ = tx.send(AppMessage::Log("Pre-computing Reference Waveforms...".to_string()));
-    let pss_refs: Vec<_> = config::PSS_ROOTS.iter().map(|&u| dsp::generate_time_domain_pss(u, config::FFT_SIZE)).collect();
+    let _ = tx.send(AppMessage::Log(
+        "Pre-computing Reference Waveforms...".to_string(),
+    ));
+    let pss_refs: Vec<_> = config::PSS_ROOTS
+        .iter()
+        .map(|&u| dsp::generate_time_domain_pss(u, config::FFT_SIZE))
+        .collect();
     let sss_refs = lte::precompute_sss();
-    
+
     let num_samples = (config::SAMPLE_RATE * 0.020) as usize; // 20ms buffer
     let mut rx_buffer = vec![Complex32::new(0.0, 0.0); num_samples];
 
     let is_sweep = !matches!(mode, ScanMode::TargetCell(_));
 
     let freqs = match mode {
-        ScanMode::EarfcnList(e) => e.into_iter().filter_map(|x| dsp::earfcn_to_freq(x).map(|f| (f, format!("EARFCN {}", x)))).collect(),
-        ScanMode::Continuous { start_mhz, end_mhz, step_mhz } => {
-            let mut f = Vec::new(); let mut c = start_mhz;
-            while c <= end_mhz { f.push((c * 1e6, format!("{:.2} MHz", c))); c += step_mhz; }
+        ScanMode::EarfcnList(e) => e
+            .into_iter()
+            .filter_map(|x| dsp::earfcn_to_freq(x).map(|f| (f, format!("EARFCN {}", x))))
+            .collect(),
+        ScanMode::Continuous {
+            start_mhz,
+            end_mhz,
+            step_mhz,
+        } => {
+            let mut f = Vec::new();
+            let mut c = start_mhz;
+            while c <= end_mhz {
+                f.push((c * 1e6, format!("{:.2} MHz", c)));
+                c += step_mhz;
+            }
             f
-        },
+        }
         ScanMode::TargetCell(f) => vec![(f, format!("{:.2} MHz", f / 1e6))],
     };
 
-    let _ = tx.send(AppMessage::Log(format!("Starting scan targeting {} frequencies...", freqs.len())));
+    let _ = tx.send(AppMessage::Log(format!(
+        "Starting scan targeting {} frequencies...",
+        freqs.len()
+    )));
 
     let mut prev_sweep: Option<(f64, String, u16, u16, usize, f32, bool)> = None;
     let mut curr_sweep: Option<(f64, String, u16, u16, usize, f32, bool)> = None;
 
     for (freq, label) in freqs {
-        if stop.load(Ordering::Relaxed) { break; }
-        usrp.set_rx_frequency(&TuneRequest::with_frequency(freq), 0).unwrap();
-        thread::sleep(Duration::from_millis(50)); 
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        usrp.set_rx_frequency(&TuneRequest::with_frequency(freq), 0)
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
 
         let mut rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
-        rx_stream.send_command(&StreamCommand { command_type: StreamCommandType::CountAndDone(num_samples as u64), time: StreamTime::Now }).unwrap();
-        
+        rx_stream
+            .send_command(&StreamCommand {
+                command_type: StreamCommandType::CountAndDone(num_samples as u64),
+                time: StreamTime::Now,
+            })
+            .unwrap();
+
         let mut r = 0;
         while r < num_samples {
             let c = std::cmp::min(2000, num_samples - r);
-            if rx_stream.receive_simple(&mut rx_buffer[r..r+c]).is_err() { break; }
+            if rx_stream.receive_simple(&mut rx_buffer[r..r + c]).is_err() {
+                break;
+            }
             r += c;
         }
 
@@ -392,13 +488,19 @@ fn run_sdr_thread(
             for j in 0..(rx_buffer.len() - pss_ref.len()) {
                 let mut corr = Complex32::new(0.0, 0.0);
                 for k in 0..pss_ref.len() {
-                    corr += rx_buffer[j + k] * pss_ref[k].conj(); 
+                    corr += rx_buffer[j + k] * pss_ref[k].conj();
                 }
-                if corr.norm() > raw_max { raw_max = corr.norm(); }
+                if corr.norm() > raw_max {
+                    raw_max = corr.norm();
+                }
             }
-            if raw_max > highest_magnitude { highest_magnitude = raw_max; }
+            if raw_max > highest_magnitude {
+                highest_magnitude = raw_max;
+            }
 
-            if let Some((peak_idx, magnitude)) = dsp::find_pss_peak(&rx_buffer, pss_ref, 6.0, cfg.time_cfar) {
+            if let Some((peak_idx, magnitude)) =
+                dsp::find_pss_peak(&rx_buffer, pss_ref, 6.0, cfg.time_cfar)
+            {
                 if magnitude >= highest_magnitude && magnitude > cfg.squelch {
                     best_root_idx = i;
                     pss_peak_index = peak_idx;
@@ -408,7 +510,8 @@ fn run_sdr_thread(
         }
 
         if cell_found {
-            let (n_id_1, _) = lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
+            let (n_id_1, _) =
+                lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
             final_n_id_1 = n_id_1;
             pci = 3 * n_id_1 + (best_root_idx as u16);
 
@@ -416,23 +519,24 @@ fn run_sdr_thread(
             if !is_sweep {
                 // --- FIX 2: Apply CFO Correction to the buffer in-place ---
                 let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index);
-                let _ = tx.send(AppMessage::Log(format!("[+] Applied CFO Correction. Phase drift: {:.4} rad/sample", drift)));
+                let _ = tx.send(AppMessage::Log(format!(
+                    "[+] Applied CFO Correction. Phase drift: {:.4} rad/sample",
+                    drift
+                )));
 
                 if let Some(symbols) = lte::extract_pbch_symbols(&rx_buffer, pss_peak_index) {
-                    
-                    let const_pts: Vec<[f64; 2]> = symbols.iter()
-                        .map(|c| [c.re as f64, c.im as f64])
-                        .collect();
-                    
+                    let const_pts: Vec<[f64; 2]> =
+                        symbols.iter().map(|c| [c.re as f64, c.im as f64]).collect();
+
                     let _ = tx.send(AppMessage::PbchConstellation(const_pts));
 
                     let _ = tx.send(AppMessage::MibDecoded {
                         freq_mhz: freq / 1e6,
                         pci,
-                        bandwidth: "Pending Decode...".to_string(), 
+                        bandwidth: "Pending Decode...".to_string(),
                         sfn: 0,
-                        antennas: 4, 
-                        phich: "Pending".to_string()
+                        antennas: 4,
+                        phich: "Pending".to_string(),
                     });
                 }
                 break; // Stop after analyzing the target cell
@@ -440,11 +544,19 @@ fn run_sdr_thread(
         }
 
         if is_sweep {
-            let next_sweep = (freq / 1e6, label.clone(), pci, final_n_id_1, best_root_idx, highest_magnitude, cell_found);
+            let next_sweep = (
+                freq / 1e6,
+                label.clone(),
+                pci,
+                final_n_id_1,
+                best_root_idx,
+                highest_magnitude,
+                cell_found,
+            );
 
             if let Some(curr) = &curr_sweep {
                 let mut is_local_max = true;
-                
+
                 if let Some(prev) = &prev_sweep {
                     if (curr.0 - prev.0).abs() <= cfg.freq_cfar && curr.5 < prev.5 {
                         is_local_max = false;
@@ -456,8 +568,12 @@ fn run_sdr_thread(
 
                 let is_valid_cell = curr.6 && is_local_max;
 
-                let _ = tx.send(AppMessage::PlotPoint { freq_mhz: curr.0, magnitude: curr.5, is_cell: is_valid_cell });
-                
+                let _ = tx.send(AppMessage::PlotPoint {
+                    freq_mhz: curr.0,
+                    magnitude: curr.5,
+                    is_cell: is_valid_cell,
+                });
+
                 if is_valid_cell {
                     let _ = tx.send(AppMessage::Log(format!(
                         "[+] CELL FOUND | {} | PCI: {} (N_ID_1: {}, N_ID_2: {}) | Mag: {:.2}",
@@ -480,9 +596,13 @@ fn run_sdr_thread(
                 }
             }
             let is_valid_cell = curr.6 && is_local_max;
-            
-            let _ = tx.send(AppMessage::PlotPoint { freq_mhz: curr.0, magnitude: curr.5, is_cell: is_valid_cell });
-            
+
+            let _ = tx.send(AppMessage::PlotPoint {
+                freq_mhz: curr.0,
+                magnitude: curr.5,
+                is_cell: is_valid_cell,
+            });
+
             if is_valid_cell {
                 let _ = tx.send(AppMessage::Log(format!(
                     "[+] CELL FOUND | {} | PCI: {} (N_ID_1: {}, N_ID_2: {}) | Mag: {:.2}",
@@ -500,10 +620,16 @@ fn run_sdr_thread(
 // 5. GUI MODULE
 // ==============================================================================
 #[derive(PartialEq)]
-enum UiTab { Scanner, CellAnalyzer }
+enum UiTab {
+    Scanner,
+    CellAnalyzer,
+}
 
 #[derive(PartialEq)]
-enum UiSweepMode { Earfcn, Continuous }
+enum UiSweepMode {
+    Earfcn,
+    Continuous,
+}
 
 struct ScannerApp {
     active_tab: UiTab,
@@ -516,7 +642,7 @@ struct ScannerApp {
     time_cfar_input: String,
     freq_cfar_input: String,
     target_input: String,
-    mib_stats: Option<(f64, u16, String, u32, u8, String)>, 
+    mib_stats: Option<(f64, u16, String, u32, u8, String)>,
     is_scanning: bool,
     logs: Vec<String>,
     plot_noise: Vec<[f64; 2]>,
@@ -542,13 +668,14 @@ impl ScannerApp {
             freq_cfar_input: "2.0".to_string(),
             target_input: "1815.0".to_string(),
             mib_stats: None,
-            is_scanning: false, 
+            is_scanning: false,
             logs: Vec::new(),
             plot_noise: Vec::new(),
             plot_cells: Vec::new(),
             plot_constellation: Vec::new(),
             stop_signal: Arc::new(AtomicBool::new(false)),
-            rx, tx,
+            rx,
+            tx,
         }
     }
 }
@@ -559,141 +686,218 @@ impl eframe::App for ScannerApp {
             match msg {
                 AppMessage::Log(t) => self.logs.push(t),
                 AppMessage::SweepComplete => self.is_scanning = false,
-                AppMessage::PlotPoint { freq_mhz, magnitude, is_cell } => {
+                AppMessage::PlotPoint {
+                    freq_mhz,
+                    magnitude,
+                    is_cell,
+                } => {
                     let point = [freq_mhz, magnitude as f64];
-                    if is_cell { self.plot_cells.push(point); } 
-                    else { self.plot_noise.push(point); }
-                },
+                    if is_cell {
+                        self.plot_cells.push(point);
+                    } else {
+                        self.plot_noise.push(point);
+                    }
+                }
                 AppMessage::PbchConstellation(pts) => {
                     self.plot_constellation = pts;
-                    self.logs.push("[+] Extracted Raw PBCH I/Q Symbols".to_string());
-                },
-                AppMessage::MibDecoded { freq_mhz, pci, bandwidth, sfn, antennas, phich } => {
+                    self.logs
+                        .push("[+] Extracted Raw PBCH I/Q Symbols".to_string());
+                }
+                AppMessage::MibDecoded {
+                    freq_mhz,
+                    pci,
+                    bandwidth,
+                    sfn,
+                    antennas,
+                    phich,
+                } => {
                     self.mib_stats = Some((freq_mhz, pci, bandwidth, sfn, antennas, phich));
                     self.logs.push(format!("[+] Decoded MIB for PCI {}", pci));
                 }
             }
         }
 
-        if self.is_scanning { ctx.request_repaint(); }
+        if self.is_scanning {
+            ctx.request_repaint();
+        }
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.active_tab, UiTab::Scanner, "📡 Spectrum Scanner");
-                ui.selectable_value(&mut self.active_tab, UiTab::CellAnalyzer, "🔍 Targeted Cell Analyzer");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    UiTab::CellAnalyzer,
+                    "🔍 Targeted Cell Analyzer",
+                );
             });
         });
 
-        egui::SidePanel::left("controls").min_width(260.0).show(ctx, |ui| {
-            ui.add_space(10.0);
-            
-            ui.add_enabled_ui(!self.is_scanning, |ui| {
-                if self.active_tab == UiTab::Scanner {
-                    ui.heading("Sweep Controls");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.sweep_mode, UiSweepMode::Earfcn, "EARFCN List");
-                        ui.selectable_value(&mut self.sweep_mode, UiSweepMode::Continuous, "Continuous");
-                    });
-                    ui.add_space(10.0);
+        egui::SidePanel::left("controls")
+            .min_width(260.0)
+            .show(ctx, |ui| {
+                ui.add_space(10.0);
 
-                    if self.sweep_mode == UiSweepMode::Earfcn {
-                        ui.label("EARFCNs (comma separated):");
-                        ui.text_edit_multiline(&mut self.earfcn_input);
+                ui.add_enabled_ui(!self.is_scanning, |ui| {
+                    if self.active_tab == UiTab::Scanner {
+                        ui.heading("Sweep Controls");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut self.sweep_mode,
+                                UiSweepMode::Earfcn,
+                                "EARFCN List",
+                            );
+                            ui.selectable_value(
+                                &mut self.sweep_mode,
+                                UiSweepMode::Continuous,
+                                "Continuous",
+                            );
+                        });
+                        ui.add_space(10.0);
+
+                        if self.sweep_mode == UiSweepMode::Earfcn {
+                            ui.label("EARFCNs (comma separated):");
+                            ui.text_edit_multiline(&mut self.earfcn_input);
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label("Start (MHz):");
+                                ui.text_edit_singleline(&mut self.cont_start);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("End (MHz):  ");
+                                ui.text_edit_singleline(&mut self.cont_end);
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Step (MHz): ");
+                                ui.text_edit_singleline(&mut self.cont_step);
+                            });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Min Mag (Squelch):");
+                            ui.text_edit_singleline(&mut self.squelch_input);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Time CFAR (Samples):");
+                            ui.text_edit_singleline(&mut self.time_cfar_input);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Freq CFAR (MHz):");
+                            ui.text_edit_singleline(&mut self.freq_cfar_input);
+                        });
                     } else {
-                        ui.horizontal(|ui| { ui.label("Start (MHz):"); ui.text_edit_singleline(&mut self.cont_start); });
-                        ui.horizontal(|ui| { ui.label("End (MHz):  "); ui.text_edit_singleline(&mut self.cont_end); });
-                        ui.horizontal(|ui| { ui.label("Step (MHz): "); ui.text_edit_singleline(&mut self.cont_step); });
+                        ui.heading("Deep Cell Analyzer");
+                        ui.label("Enter Target Frequency (MHz) or EARFCN:");
+                        ui.text_edit_singleline(&mut self.target_input);
                     }
+                });
 
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| { ui.label("Min Mag (Squelch):"); ui.text_edit_singleline(&mut self.squelch_input); });
-                    ui.horizontal(|ui| { ui.label("Time CFAR (Samples):"); ui.text_edit_singleline(&mut self.time_cfar_input); });
-                    ui.horizontal(|ui| { ui.label("Freq CFAR (MHz):"); ui.text_edit_singleline(&mut self.freq_cfar_input); });
-                    
-                } else {
-                    ui.heading("Deep Cell Analyzer");
-                    ui.label("Enter Target Frequency (MHz) or EARFCN:");
-                    ui.text_edit_singleline(&mut self.target_input);
-                }
-            });
-            
-            ui.add_space(15.0);
-            if !self.is_scanning {
-                let btn_text = if self.active_tab == UiTab::Scanner { "▶ Start Sweep" } else { "▶ Decode MIB" };
-                
-                if ui.button(btn_text).clicked() {
-                    self.is_scanning = true;
-                    self.stop_signal.store(false, Ordering::Relaxed);
-                    self.logs.clear();
-                    self.plot_cells.clear();
-                    self.plot_noise.clear();
-                    self.plot_constellation.clear();
-                    self.mib_stats = None;
-                    
-                    let cfg = ScannerConfig {
-                        squelch: self.squelch_input.parse().unwrap_or(15000.0),
-                        time_cfar: self.time_cfar_input.parse().unwrap_or(100),
-                        freq_cfar: self.freq_cfar_input.parse().unwrap_or(2.0),
+                ui.add_space(15.0);
+                if !self.is_scanning {
+                    let btn_text = if self.active_tab == UiTab::Scanner {
+                        "▶ Start Sweep"
+                    } else {
+                        "▶ Decode MIB"
                     };
 
-                    let mode = if self.active_tab == UiTab::Scanner {
-                        if self.sweep_mode == UiSweepMode::Earfcn {
-                            ScanMode::EarfcnList(self.earfcn_input.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+                    if ui.button(btn_text).clicked() {
+                        self.is_scanning = true;
+                        self.stop_signal.store(false, Ordering::Relaxed);
+                        self.logs.clear();
+                        self.plot_cells.clear();
+                        self.plot_noise.clear();
+                        self.plot_constellation.clear();
+                        self.mib_stats = None;
+
+                        let cfg = ScannerConfig {
+                            squelch: self.squelch_input.parse().unwrap_or(15000.0),
+                            time_cfar: self.time_cfar_input.parse().unwrap_or(100),
+                            freq_cfar: self.freq_cfar_input.parse().unwrap_or(2.0),
+                        };
+
+                        let mode = if self.active_tab == UiTab::Scanner {
+                            if self.sweep_mode == UiSweepMode::Earfcn {
+                                ScanMode::EarfcnList(
+                                    self.earfcn_input
+                                        .split(',')
+                                        .filter_map(|s| s.trim().parse().ok())
+                                        .collect(),
+                                )
+                            } else {
+                                ScanMode::Continuous {
+                                    start_mhz: self.cont_start.parse().unwrap_or(1800.0),
+                                    end_mhz: self.cont_end.parse().unwrap_or(1880.0),
+                                    step_mhz: self.cont_step.parse().unwrap_or(1.0),
+                                }
+                            }
                         } else {
-                            ScanMode::Continuous {
-                                start_mhz: self.cont_start.parse().unwrap_or(1800.0),
-                                end_mhz: self.cont_end.parse().unwrap_or(1880.0),
-                                step_mhz: self.cont_step.parse().unwrap_or(1.0),
+                            let input: f64 = self.target_input.parse().unwrap_or(1800.0);
+                            let target_hz = if input < 10000.0 {
+                                dsp::earfcn_to_freq(input as u32).unwrap()
+                            } else {
+                                input * 1e6
+                            };
+                            ScanMode::TargetCell(target_hz)
+                        };
+
+                        let stop_clone = Arc::clone(&self.stop_signal);
+                        let tx_clone = self.tx.clone();
+                        thread::spawn(move || run_sdr_thread(mode, cfg, tx_clone, stop_clone));
+                    }
+                } else {
+                    if ui.button("⏹ Stop").clicked() {
+                        self.stop_signal.store(true, Ordering::Relaxed);
+                        self.logs.push("Stopping task...".to_string());
+                    }
+                }
+
+                ui.separator();
+                ui.heading("Log Output");
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for log in &self.logs {
+                            if log.contains("[+]") {
+                                ui.colored_label(egui::Color32::LIGHT_GREEN, log);
+                            } else {
+                                ui.label(log);
                             }
                         }
-                    } else {
-                        let input: f64 = self.target_input.parse().unwrap_or(1800.0);
-                        let target_hz = if input < 10000.0 { dsp::earfcn_to_freq(input as u32).unwrap() } else { input * 1e6 };
-                        ScanMode::TargetCell(target_hz)
-                    };
-
-                    let stop_clone = Arc::clone(&self.stop_signal);
-                    let tx_clone = self.tx.clone();
-                    thread::spawn(move || run_sdr_thread(mode, cfg, tx_clone, stop_clone));
-                }
-            } else {
-                if ui.button("⏹ Stop").clicked() { 
-                    self.stop_signal.store(true, Ordering::Relaxed); 
-                    self.logs.push("Stopping task...".to_string());
-                }
-            }
-            
-            ui.separator();
-            ui.heading("Log Output");
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                for log in &self.logs {
-                    if log.contains("[+]") { ui.colored_label(egui::Color32::LIGHT_GREEN, log); } 
-                    else { ui.label(log); }
-                }
+                    });
             });
-        });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.active_tab == UiTab::CellAnalyzer {
                 ui.heading("Master Information Block (MIB) Data");
                 ui.separator();
-                
+
                 if let Some((freq, pci, bw, sfn, ant, phich)) = &self.mib_stats {
                     ui.label(format!("Frequency: {:.2} MHz", freq));
                     ui.label(format!("Physical Cell ID: {}", pci));
                     ui.add_space(10.0);
-                    
-                    egui::Grid::new("mib_grid").striped(true).spacing([40.0, 8.0]).show(ui, |ui| {
-                        ui.label("System Bandwidth:"); ui.strong(bw); ui.end_row();
-                        ui.label("System Frame Number (SFN):"); ui.strong(sfn.to_string()); ui.end_row();
-                        ui.label("Antenna Ports:"); ui.strong(ant.to_string()); ui.end_row();
-                        ui.label("PHICH Config:"); ui.strong(phich); ui.end_row();
-                    });
+
+                    egui::Grid::new("mib_grid")
+                        .striped(true)
+                        .spacing([40.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label("System Bandwidth:");
+                            ui.strong(bw);
+                            ui.end_row();
+                            ui.label("System Frame Number (SFN):");
+                            ui.strong(sfn.to_string());
+                            ui.end_row();
+                            ui.label("Antenna Ports:");
+                            ui.strong(ant.to_string());
+                            ui.end_row();
+                            ui.label("PHICH Config:");
+                            ui.strong(phich);
+                            ui.end_row();
+                        });
 
                     ui.add_space(20.0);
                     ui.separator();
                     ui.heading("PBCH Constellation (Raw Subcarriers)");
-                    
+
                     Plot::new("constellation_plot")
                         .data_aspect(1.0)
                         .x_axis_label("In-Phase (I)")
@@ -703,10 +907,9 @@ impl eframe::App for ScannerApp {
                             plot_ui.points(
                                 Points::new("PBCH Symbols", pts)
                                     .color(egui::Color32::from_rgb(0, 200, 255))
-                                    .radius(3.0)
+                                    .radius(3.0),
                             );
                         });
-
                 } else if self.is_scanning {
                     ui.label("Synchronizing and Decoding PBCH... Please wait.");
                 } else {
@@ -721,8 +924,16 @@ impl eframe::App for ScannerApp {
                     .x_axis_label("Frequency (MHz)")
                     .y_axis_label("Correlation Magnitude")
                     .show(ui, |plot_ui| {
-                        plot_ui.points(Points::new("Noise / Background", noise_pts).color(egui::Color32::DARK_GRAY).radius(2.0));
-                        plot_ui.points(Points::new("Valid LTE Cell (PCI)", cell_pts).color(egui::Color32::GREEN).radius(5.0));
+                        plot_ui.points(
+                            Points::new("Noise / Background", noise_pts)
+                                .color(egui::Color32::DARK_GRAY)
+                                .radius(2.0),
+                        );
+                        plot_ui.points(
+                            Points::new("Valid LTE Cell (PCI)", cell_pts)
+                                .color(egui::Color32::GREEN)
+                                .radius(5.0),
+                        );
                     });
             }
         });
@@ -730,8 +941,12 @@ impl eframe::App for ScannerApp {
 }
 
 fn main() -> eframe::Result<()> {
-    eframe::run_native("LTE Analyzer", eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1050.0, 650.0]),
-        ..Default::default()
-    }, Box::new(|cc| Ok(Box::new(ScannerApp::new(cc)))))
+    eframe::run_native(
+        "LTE Analyzer",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([1050.0, 650.0]),
+            ..Default::default()
+        },
+        Box::new(|cc| Ok(Box::new(ScannerApp::new(cc)))),
+    )
 }
