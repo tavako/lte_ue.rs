@@ -356,42 +356,197 @@ pub mod lte {
         (best_n_id_1 as u16, max_corr)
     }
 
-    pub fn extract_pbch_symbols(
+    pub fn prbs_gen(c_init: u32, len: usize) -> Vec<u8> {
+        let mut x1: u32 = 1;
+        let mut x2: u32 = c_init;
+        let mut seq = Vec::with_capacity(len);
+        
+        for _ in 0..1600 {
+            let x1_next = ((x1 >> 3) ^ x1) & 1;
+            x1 = (x1 >> 1) | (x1_next << 30);
+            
+            let x2_next = ((x2 >> 3) ^ (x2 >> 2) ^ (x2 >> 1) ^ x2) & 1;
+            x2 = (x2 >> 1) | (x2_next << 30);
+        }
+        
+        for _ in 0..len {
+            let x1_next = ((x1 >> 3) ^ x1) & 1;
+            let out1 = x1 & 1;
+            x1 = (x1 >> 1) | (x1_next << 30);
+            
+            let x2_next = ((x2 >> 3) ^ (x2 >> 2) ^ (x2 >> 1) ^ x2) & 1;
+            let out2 = x2 & 1;
+            x2 = (x2 >> 1) | (x2_next << 30);
+            
+            seq.push((out1 ^ out2) as u8);
+        }
+        seq
+    }
+
+    pub fn generate_crs(pci: u16, ns: usize, l: usize) -> Vec<Complex32> {
+        let c_init = (1024 * (7 * (ns as u32 + 1) + l as u32 + 1) * (2 * pci as u32 + 1) + 2 * pci as u32 + 1) as u32;
+        let seq = prbs_gen(c_init, 440);
+        let mut crs = Vec::with_capacity(12);
+        for m_prime in 0..12 {
+            let m = m_prime + 104; // N_max_RB_DL = 110, N_RB_DL = 6. m = m_prime + 110 - 6
+            let re = (1.0 - 2.0 * seq[2 * m] as f32) * std::f32::consts::FRAC_1_SQRT_2;
+            let im = (1.0 - 2.0 * seq[2 * m + 1] as f32) * std::f32::consts::FRAC_1_SQRT_2;
+            crs.push(Complex32::new(re, im));
+        }
+        crs
+    }
+
+    fn interpolate_h(h_ls: &[(usize, Complex32)]) -> Vec<Complex32> {
+        let mut h_full = vec![Complex32::new(0.0, 0.0); 72];
+        for k in 0..72 {
+            let mut left = h_ls[0];
+            let mut right = h_ls[h_ls.len() - 1];
+            for &(idx, val) in h_ls {
+                if idx <= k { left = (idx, val); }
+            }
+            for &(idx, val) in h_ls.iter().rev() {
+                if idx >= k { right = (idx, val); }
+            }
+            if left.0 == right.0 {
+                h_full[k] = left.1;
+            } else {
+                let weight_r = (k - left.0) as f32 / (right.0 - left.0) as f32;
+                let weight_l = 1.0 - weight_r;
+                h_full[k] = left.1 * weight_l + right.1 * weight_r;
+            }
+        }
+        h_full
+    }
+
+    fn estimate_h_sym(fft_sym: &[Complex32], pci: u16, ns: usize, l: usize, port: usize) -> Vec<Complex32> {
+        let v_shift = (pci % 6) as usize;
+        let v = match (port, l) {
+            (0, 0) => 0, (0, 4) => 3,
+            (1, 0) => 3, (1, 4) => 0,
+            (2, 1) => 0, (3, 1) => 3,
+            _ => panic!("Invalid CRS port/l"),
+        };
+        let crs_seq = generate_crs(pci, ns, l);
+        let mut h_ls = Vec::new();
+        for m_prime in 0..12 {
+            let k_rel = 6 * m_prime + (v + v_shift) % 6;
+            let y = fft_sym[k_rel];
+            let x = crs_seq[m_prime];
+            let h = y * x.conj(); 
+            h_ls.push((k_rel, h));
+        }
+        interpolate_h(&h_ls)
+    }
+
+    pub fn extract_pbch_constellation_4port(
         rx_buffer: &[Complex32],
         pss_index: usize,
-    ) -> Option<Vec<Complex32>> {
+        pci: u16,
+    ) -> Option<Vec<[f64; 2]>> {
+        let fft_size = FFT_SIZE;
         let mut planner = FftPlanner::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let mut pbch_symbols = Vec::with_capacity(4 * 72);
+        let fft = planner.plan_fft_forward(fft_size);
 
-        let mut current_idx = pss_index + FFT_SIZE; // PBCH starts exactly after PSS
-
+        let mut symbols_fft = Vec::new();
+        let mut current_idx = pss_index + fft_size; 
         let timing_advance = 2;
 
-        for symbol in 0..4 {
-            let cp_len = if symbol == 0 { 10 } else { 9 };
-            current_idx += cp_len;
-
+        for _ in 7..=11 {
+            current_idx += 9;
             let window_start = current_idx.saturating_sub(timing_advance);
-
-            if window_start + FFT_SIZE > rx_buffer.len() {
+            if window_start + fft_size > rx_buffer.len() {
                 return None;
             }
-
-            let mut sym_buf = rx_buffer[window_start..window_start + FFT_SIZE].to_vec();
+            let mut sym_buf = rx_buffer[window_start..window_start + fft_size].to_vec();
             fft.process(&mut sym_buf);
 
-            for i in (FFT_SIZE - 36)..FFT_SIZE {
-                pbch_symbols.push(sym_buf[i]);
+            let mut res = Vec::with_capacity(72);
+            for i in (fft_size - 36)..fft_size {
+                res.push(sym_buf[i]);
             }
             for i in 1..=36 {
-                pbch_symbols.push(sym_buf[i]);
+                res.push(sym_buf[i]);
             }
-
-            current_idx += FFT_SIZE;
+            symbols_fft.push(res);
+            current_idx += fft_size;
         }
 
-        Some(pbch_symbols)
+        let h0_sym7 = estimate_h_sym(&symbols_fft[0], pci, 1, 0, 0);
+        let h0_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 0);
+        let h1_sym7 = estimate_h_sym(&symbols_fft[0], pci, 1, 0, 1);
+        let h1_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 1);
+        
+        let h2_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 2);
+        let h3_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 3);
+
+        let mut h0 = vec![Vec::new(); 4];
+        let mut h1 = vec![Vec::new(); 4];
+        for k in 0..72 {
+            h0[0].push(h0_sym7[k]);
+            h0[1].push(h0_sym7[k] * 0.75 + h0_sym11[k] * 0.25);
+            h0[2].push(h0_sym7[k] * 0.50 + h0_sym11[k] * 0.50);
+            h0[3].push(h0_sym7[k] * 0.25 + h0_sym11[k] * 0.75);
+
+            h1[0].push(h1_sym7[k]);
+            h1[1].push(h1_sym7[k] * 0.75 + h1_sym11[k] * 0.25);
+            h1[2].push(h1_sym7[k] * 0.50 + h1_sym11[k] * 0.50);
+            h1[3].push(h1_sym7[k] * 0.25 + h1_sym11[k] * 0.75);
+        }
+        let h2 = vec![h2_sym8.clone(), h2_sym8.clone(), h2_sym8.clone(), h2_sym8.clone()];
+        let h3 = vec![h3_sym8.clone(), h3_sym8.clone(), h3_sym8.clone(), h3_sym8.clone()];
+
+        let mut constellation = Vec::new();
+        let mut pair_idx = 0;
+        let v_shift = (pci % 6) as usize;
+
+        for s in 0..4 {
+            let sym_idx = s + 7;
+            let mut available = Vec::new();
+            for k in 0..72 {
+                let is_crs = if sym_idx == 7 || sym_idx == 8 {
+                    k % 3 == v_shift % 3
+                } else {
+                    false
+                };
+                if !is_crs {
+                    available.push(k);
+                }
+            }
+
+            for chunk in available.chunks_exact(2) {
+                let k0 = chunk[0];
+                let k1 = chunk[1];
+
+                let y0 = symbols_fft[s][k0];
+                let y1 = symbols_fft[s][k1];
+
+                if pair_idx % 2 == 0 {
+                    let h00 = h0[s][k0];
+                    let h10 = h1[s][k0];
+                    let h01 = h0[s][k1];
+                    let h11 = h1[s][k1];
+
+                    let x0_est = h00.conj() * y0 + h11 * y1.conj();
+                    let x1_est = h10.conj() * y0 - h01 * y1.conj();
+                    let denom = h00.norm_sqr() + h11.norm_sqr() + 1e-9;
+                    constellation.push([x0_est.re as f64 / denom as f64, x0_est.im as f64 / denom as f64]);
+                    constellation.push([x1_est.re as f64 / denom as f64, x1_est.im as f64 / denom as f64]);
+                } else {
+                    let h20 = h2[s][k0];
+                    let h30 = h3[s][k0];
+                    let h21 = h2[s][k1];
+                    let h31 = h3[s][k1];
+
+                    let x0_est = h20.conj() * y0 + h31 * y1.conj();
+                    let x1_est = h30.conj() * y0 - h21 * y1.conj();
+                    let denom = h20.norm_sqr() + h31.norm_sqr() + 1e-9;
+                    constellation.push([x0_est.re as f64 / denom as f64, x0_est.im as f64 / denom as f64]);
+                    constellation.push([x1_est.re as f64 / denom as f64, x1_est.im as f64 / denom as f64]);
+                }
+                pair_idx += 1;
+            }
+        }
+        Some(constellation)
     }
 }
 
@@ -543,10 +698,7 @@ fn run_sdr_thread(
                     drift
                 )));
 
-                if let Some(symbols) = lte::extract_pbch_symbols(&rx_buffer, pss_peak_index) {
-                    let const_pts: Vec<[f64; 2]> =
-                        symbols.iter().map(|c| [c.re as f64, c.im as f64]).collect();
-
+                if let Some(const_pts) = lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci) {
                     let _ = tx.send(AppMessage::PbchConstellation(const_pts));
 
                     let _ = tx.send(AppMessage::MibDecoded {
