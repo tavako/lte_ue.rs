@@ -365,31 +365,33 @@ pub mod lte {
         let mut x1: u32 = 1;
         let mut x2: u32 = c_init;
         let mut seq = Vec::with_capacity(len);
-        
+
         for _ in 0..1600 {
             let x1_next = ((x1 >> 3) ^ x1) & 1;
             x1 = (x1 >> 1) | (x1_next << 30);
-            
+
             let x2_next = ((x2 >> 3) ^ (x2 >> 2) ^ (x2 >> 1) ^ x2) & 1;
             x2 = (x2 >> 1) | (x2_next << 30);
         }
-        
+
         for _ in 0..len {
             let x1_next = ((x1 >> 3) ^ x1) & 1;
             let out1 = x1 & 1;
             x1 = (x1 >> 1) | (x1_next << 30);
-            
+
             let x2_next = ((x2 >> 3) ^ (x2 >> 2) ^ (x2 >> 1) ^ x2) & 1;
             let out2 = x2 & 1;
             x2 = (x2 >> 1) | (x2_next << 30);
-            
+
             seq.push((out1 ^ out2) as u8);
         }
         seq
     }
 
     pub fn generate_crs(pci: u16, ns: usize, l: usize) -> Vec<Complex32> {
-        let c_init = (1024 * (7 * (ns as u32 + 1) + l as u32 + 1) * (2 * pci as u32 + 1) + 2 * pci as u32 + 1) as u32;
+        let c_init = (1024 * (7 * (ns as u32 + 1) + l as u32 + 1) * (2 * pci as u32 + 1)
+            + 2 * pci as u32
+            + 1) as u32;
         let seq = prbs_gen(c_init, 440);
         let mut crs = Vec::with_capacity(12);
         for m_prime in 0..12 {
@@ -407,10 +409,14 @@ pub mod lte {
             let mut left = h_ls[0];
             let mut right = h_ls[h_ls.len() - 1];
             for &(idx, val) in h_ls {
-                if idx <= k { left = (idx, val); }
+                if idx <= k {
+                    left = (idx, val);
+                }
             }
             for &(idx, val) in h_ls.iter().rev() {
-                if idx >= k { right = (idx, val); }
+                if idx >= k {
+                    right = (idx, val);
+                }
             }
             if left.0 == right.0 {
                 h_full[k] = left.1;
@@ -423,12 +429,21 @@ pub mod lte {
         h_full
     }
 
-    fn estimate_h_sym(fft_sym: &[Complex32], pci: u16, ns: usize, l: usize, port: usize) -> Vec<Complex32> {
+    fn estimate_h_sym(
+        fft_sym: &[Complex32],
+        pci: u16,
+        ns: usize,
+        l: usize,
+        port: usize,
+    ) -> Vec<Complex32> {
         let v_shift = (pci % 6) as usize;
         let v = match (port, l) {
-            (0, 0) => 0, (0, 4) => 3,
-            (1, 0) => 3, (1, 4) => 0,
-            (2, 1) => 0, (3, 1) => 3,
+            (0, 0) => 0,
+            (0, 4) => 3,
+            (1, 0) => 3,
+            (1, 4) => 0,
+            (2, 1) => 0,
+            (3, 1) => 3,
             _ => panic!("Invalid CRS port/l"),
         };
         let crs_seq = generate_crs(pci, ns, l);
@@ -437,7 +452,7 @@ pub mod lte {
             let k_rel = 6 * m_prime + (v + v_shift) % 6;
             let y = fft_sym[k_rel];
             let x = crs_seq[m_prime];
-            let h = y * x.conj(); 
+            let h = y * x.conj();
             h_ls.push((k_rel, h));
         }
         interpolate_h(&h_ls)
@@ -453,7 +468,7 @@ pub mod lte {
         let fft = planner.plan_fft_forward(fft_size);
 
         let mut symbols_fft = Vec::new();
-        let mut current_idx = pss_index + fft_size; 
+        let mut current_idx = pss_index + fft_size;
         let timing_advance = 0;
 
         for s in 7..=11 {
@@ -481,7 +496,7 @@ pub mod lte {
         let h0_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 0);
         let h1_sym7 = estimate_h_sym(&symbols_fft[0], pci, 1, 0, 1);
         let h1_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 1);
-        
+
         let h2_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 2);
         let h3_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 3);
 
@@ -498,8 +513,18 @@ pub mod lte {
             h1[2].push(h1_sym7[k] * 0.50 + h1_sym11[k] * 0.50);
             h1[3].push(h1_sym7[k] * 0.25 + h1_sym11[k] * 0.75);
         }
-        let h2 = vec![h2_sym8.clone(), h2_sym8.clone(), h2_sym8.clone(), h2_sym8.clone()];
-        let h3 = vec![h3_sym8.clone(), h3_sym8.clone(), h3_sym8.clone(), h3_sym8.clone()];
+        let h2 = vec![
+            h2_sym8.clone(),
+            h2_sym8.clone(),
+            h2_sym8.clone(),
+            h2_sym8.clone(),
+        ];
+        let h3 = vec![
+            h3_sym8.clone(),
+            h3_sym8.clone(),
+            h3_sym8.clone(),
+            h3_sym8.clone(),
+        ];
 
         let mut constellation = Vec::new();
         let mut pair_idx = 0;
@@ -533,8 +558,14 @@ pub mod lte {
                     let x0_est = h00.conj() * y0 + h20 * y1.conj();
                     let x1_est = h00.conj() * y1 - h20 * y0.conj();
                     let denom = h00.norm_sqr() + h20.norm_sqr() + 1e-9;
-                    constellation.push([x0_est.re as f64 / denom as f64, x0_est.im as f64 / denom as f64]);
-                    constellation.push([x1_est.re as f64 / denom as f64, x1_est.im as f64 / denom as f64]);
+                    constellation.push([
+                        x0_est.re as f64 / denom as f64,
+                        x0_est.im as f64 / denom as f64,
+                    ]);
+                    constellation.push([
+                        x1_est.re as f64 / denom as f64,
+                        x1_est.im as f64 / denom as f64,
+                    ]);
                 } else {
                     let h10 = h1[s][k0];
                     let h30 = h3[s][k0];
@@ -542,8 +573,14 @@ pub mod lte {
                     let x0_est = h10.conj() * y0 + h30 * y1.conj();
                     let x1_est = h10.conj() * y1 - h30 * y0.conj();
                     let denom = h10.norm_sqr() + h30.norm_sqr() + 1e-9;
-                    constellation.push([x0_est.re as f64 / denom as f64, x0_est.im as f64 / denom as f64]);
-                    constellation.push([x1_est.re as f64 / denom as f64, x1_est.im as f64 / denom as f64]);
+                    constellation.push([
+                        x0_est.re as f64 / denom as f64,
+                        x0_est.im as f64 / denom as f64,
+                    ]);
+                    constellation.push([
+                        x1_est.re as f64 / denom as f64,
+                        x1_est.im as f64 / denom as f64,
+                    ]);
                 }
                 pair_idx += 1;
             }
@@ -568,8 +605,11 @@ fn run_sdr_thread(
     let sss_refs = lte::precompute_sss();
 
     if let ScanMode::OfflineFile(path) = &mode {
-        let _ = tx.send(AppMessage::Log(format!("📂 Loading offline file: {}", path)));
-        
+        let _ = tx.send(AppMessage::Log(format!(
+            "📂 Loading offline file: {}",
+            path
+        )));
+
         let mut file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) => {
@@ -578,7 +618,7 @@ fn run_sdr_thread(
                 return;
             }
         };
-        
+
         let mut bytes = Vec::new();
         use std::io::Read;
         if let Err(e) = file.read_to_end(&mut bytes) {
@@ -586,22 +626,27 @@ fn run_sdr_thread(
             let _ = tx.send(AppMessage::SweepComplete);
             return;
         }
-        
+
         let mut rx_buffer = Vec::new();
         for chunk in bytes.chunks_exact(8) {
             let re = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let im = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
             rx_buffer.push(Complex32::new(re, im));
         }
-        
+
         if rx_buffer.is_empty() {
-            let _ = tx.send(AppMessage::Log("[-] Loaded 0 samples from file".to_string()));
+            let _ = tx.send(AppMessage::Log(
+                "[-] Loaded 0 samples from file".to_string(),
+            ));
             let _ = tx.send(AppMessage::SweepComplete);
             return;
         }
-        
-        let _ = tx.send(AppMessage::Log(format!("[+] Loaded {} samples from offline file", rx_buffer.len())));
-        
+
+        let _ = tx.send(AppMessage::Log(format!(
+            "[+] Loaded {} samples from offline file",
+            rx_buffer.len()
+        )));
+
         let mut cell_found = false;
         let mut highest_magnitude = 0.0;
         let mut best_root_idx = 0;
@@ -650,7 +695,9 @@ fn run_sdr_thread(
                 drift
             )));
 
-            if let Some(const_pts) = lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci) {
+            if let Some(const_pts) =
+                lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci)
+            {
                 let _ = tx.send(AppMessage::PbchConstellation(const_pts));
 
                 let _ = tx.send(AppMessage::MibDecoded {
@@ -663,9 +710,11 @@ fn run_sdr_thread(
                 });
             }
         } else {
-            let _ = tx.send(AppMessage::Log("[-] No cell found in offline samples".to_string()));
+            let _ = tx.send(AppMessage::Log(
+                "[-] No cell found in offline samples".to_string(),
+            ));
         }
-        
+
         let _ = tx.send(AppMessage::SweepComplete);
         return;
     }
@@ -804,7 +853,9 @@ fn run_sdr_thread(
                     drift
                 )));
 
-                if let Some(const_pts) = lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci) {
+                if let Some(const_pts) =
+                    lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci)
+                {
                     let _ = tx.send(AppMessage::PbchConstellation(const_pts));
 
                     let _ = tx.send(AppMessage::MibDecoded {
