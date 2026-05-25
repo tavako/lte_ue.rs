@@ -437,14 +437,16 @@ pub mod lte {
         port: usize,
     ) -> Vec<Complex32> {
         let v_shift = (pci % 6) as usize;
-        let v = match (port, l) {
-            (0, 0) => 0,
-            (0, 4) => 3,
-            (1, 0) => 3,
-            (1, 4) => 0,
-            (2, 1) => 0,
-            (3, 1) => 3,
-            _ => panic!("Invalid CRS port/l"),
+        let v = match (port, l, ns % 2) {
+            (0, 0, _) => 0,
+            (0, 4, _) => 3,
+            (1, 0, _) => 3,
+            (1, 4, _) => 0,
+            (2, 1, 0) => 0,
+            (2, 1, 1) => 3,
+            (3, 1, 0) => 3,
+            (3, 1, 1) => 0,
+            _ => panic!("Invalid CRS port/l/ns"),
         };
         let crs_seq = generate_crs(pci, ns, l);
         let mut h_ls = Vec::new();
