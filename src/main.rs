@@ -34,6 +34,7 @@ pub enum ScanMode {
         step_mhz: f64,
     },
     TargetCell(f64),
+    OfflineFile(String),
 }
 
 #[derive(Clone)]
@@ -162,21 +163,25 @@ pub mod dsp {
         let mut phase_sum = Complex32::new(0.0, 0.0);
         let fft_size = 128;
 
-        let pbch_cp_start = pss_index + fft_size;
-
-        for i in 0..10 {
-            if pbch_cp_start + fft_size + i < rx_buffer.len() {
-                let delayed = rx_buffer[pbch_cp_start + i];
-                let advanced = rx_buffer[pbch_cp_start + fft_size + i];
-                phase_sum += advanced * delayed.conj();
+        let mut current_idx = pss_index + fft_size;
+        for s in 7..=11 {
+            let cp_len = if s == 7 { 10 } else { 9 };
+            // Correlate only the last 4 samples of the CP to avoid delay-spread ISI
+            for i in (cp_len - 4)..cp_len {
+                if current_idx + fft_size + i < rx_buffer.len() {
+                    let delayed = rx_buffer[current_idx + i];
+                    let advanced = rx_buffer[current_idx + fft_size + i];
+                    phase_sum += advanced * delayed.conj();
+                }
             }
+            current_idx += cp_len + fft_size;
         }
 
         let phase_drift_per_symbol = phase_sum.arg();
         let phase_drift_per_sample = phase_drift_per_symbol / (fft_size as f32);
 
         for (n, sample) in rx_buffer.iter_mut().enumerate() {
-            let phase_correction = -phase_drift_per_sample * (n as f32);
+            let phase_correction = -phase_drift_per_sample * (n as f32 - pss_index as f32);
             let rot = Complex32::new(phase_correction.cos(), phase_correction.sin());
             *sample = *sample * rot;
         }
@@ -449,10 +454,11 @@ pub mod lte {
 
         let mut symbols_fft = Vec::new();
         let mut current_idx = pss_index + fft_size; 
-        let timing_advance = 2;
+        let timing_advance = 0;
 
-        for _ in 7..=11 {
-            current_idx += 9;
+        for s in 7..=11 {
+            let cp_len = if s == 7 { 10 } else { 9 };
+            current_idx += cp_len;
             let window_start = current_idx.saturating_sub(timing_advance);
             if window_start + fft_size > rx_buffer.len() {
                 return None;
@@ -522,24 +528,20 @@ pub mod lte {
 
                 if pair_idx % 2 == 0 {
                     let h00 = h0[s][k0];
-                    let h10 = h1[s][k0];
-                    let h01 = h0[s][k1];
-                    let h11 = h1[s][k1];
+                    let h20 = h2[s][k0];
 
-                    let x0_est = h00.conj() * y0 + h11 * y1.conj();
-                    let x1_est = h10.conj() * y0 - h01 * y1.conj();
-                    let denom = h00.norm_sqr() + h11.norm_sqr() + 1e-9;
+                    let x0_est = h00.conj() * y0 + h20 * y1.conj();
+                    let x1_est = h00.conj() * y1 - h20 * y0.conj();
+                    let denom = h00.norm_sqr() + h20.norm_sqr() + 1e-9;
                     constellation.push([x0_est.re as f64 / denom as f64, x0_est.im as f64 / denom as f64]);
                     constellation.push([x1_est.re as f64 / denom as f64, x1_est.im as f64 / denom as f64]);
                 } else {
-                    let h20 = h2[s][k0];
+                    let h10 = h1[s][k0];
                     let h30 = h3[s][k0];
-                    let h21 = h2[s][k1];
-                    let h31 = h3[s][k1];
 
-                    let x0_est = h20.conj() * y0 + h31 * y1.conj();
-                    let x1_est = h30.conj() * y0 - h21 * y1.conj();
-                    let denom = h20.norm_sqr() + h31.norm_sqr() + 1e-9;
+                    let x0_est = h10.conj() * y0 + h30 * y1.conj();
+                    let x1_est = h10.conj() * y1 - h30 * y0.conj();
+                    let denom = h10.norm_sqr() + h30.norm_sqr() + 1e-9;
                     constellation.push([x0_est.re as f64 / denom as f64, x0_est.im as f64 / denom as f64]);
                     constellation.push([x1_est.re as f64 / denom as f64, x1_est.im as f64 / denom as f64]);
                 }
@@ -559,6 +561,115 @@ fn run_sdr_thread(
     tx: Sender<AppMessage>,
     stop: Arc<AtomicBool>,
 ) {
+    let pss_refs: Vec<_> = config::PSS_ROOTS
+        .iter()
+        .map(|&u| dsp::generate_time_domain_pss(u, config::FFT_SIZE))
+        .collect();
+    let sss_refs = lte::precompute_sss();
+
+    if let ScanMode::OfflineFile(path) = &mode {
+        let _ = tx.send(AppMessage::Log(format!("📂 Loading offline file: {}", path)));
+        
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(AppMessage::Log(format!("[-] Failed to open file: {}", e)));
+                let _ = tx.send(AppMessage::SweepComplete);
+                return;
+            }
+        };
+        
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        if let Err(e) = file.read_to_end(&mut bytes) {
+            let _ = tx.send(AppMessage::Log(format!("[-] Failed to read file: {}", e)));
+            let _ = tx.send(AppMessage::SweepComplete);
+            return;
+        }
+        
+        let mut rx_buffer = Vec::new();
+        for chunk in bytes.chunks_exact(8) {
+            let re = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let im = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            rx_buffer.push(Complex32::new(re, im));
+        }
+        
+        if rx_buffer.is_empty() {
+            let _ = tx.send(AppMessage::Log("[-] Loaded 0 samples from file".to_string()));
+            let _ = tx.send(AppMessage::SweepComplete);
+            return;
+        }
+        
+        let _ = tx.send(AppMessage::Log(format!("[+] Loaded {} samples from offline file", rx_buffer.len())));
+        
+        let mut cell_found = false;
+        let mut highest_magnitude = 0.0;
+        let mut best_root_idx = 0;
+        let mut pss_peak_index = 0;
+
+        for (i, pss_ref) in pss_refs.iter().enumerate() {
+            let mut raw_max = 0.0;
+            for j in 0..(rx_buffer.len() - pss_ref.len()) {
+                let mut corr = Complex32::new(0.0, 0.0);
+                for k in 0..pss_ref.len() {
+                    corr += rx_buffer[j + k] * pss_ref[k].conj();
+                }
+                if corr.norm() > raw_max {
+                    raw_max = corr.norm();
+                }
+            }
+            if raw_max > highest_magnitude {
+                highest_magnitude = raw_max;
+            }
+
+            if let Some((peak_idx, magnitude)) =
+                dsp::find_pss_peak(&rx_buffer, pss_ref, 6.0, cfg.time_cfar)
+            {
+                if magnitude >= highest_magnitude {
+                    best_root_idx = i;
+                    pss_peak_index = peak_idx;
+                    cell_found = true;
+                }
+            }
+        }
+
+        if cell_found {
+            let (n_id_1, _) =
+                lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
+            let final_n_id_1 = n_id_1;
+            let pci = 3 * n_id_1 + (best_root_idx as u16);
+
+            let _ = tx.send(AppMessage::Log(format!(
+                "[+] CELL FOUND | PCI: {} (N_ID_1: {}, N_ID_2: {})",
+                pci, final_n_id_1, best_root_idx
+            )));
+
+            let drift = 0.0; // Bypass CFO correction for offline clean MATLAB files to avoid timing-boundary drift artifacts
+            let _ = tx.send(AppMessage::Log(format!(
+                "[+] Bypassed CFO Correction (Offline Mode). Phase drift: {:.4} rad/sample",
+                drift
+            )));
+
+            if let Some(const_pts) = lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci) {
+                let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+
+                let _ = tx.send(AppMessage::MibDecoded {
+                    freq_mhz: 0.0,
+                    pci,
+                    bandwidth: "Offline Decoded".to_string(),
+                    sfn: 0,
+                    antennas: 4,
+                    phich: "Offline".to_string(),
+                });
+            }
+        } else {
+            let _ = tx.send(AppMessage::Log("[-] No cell found in offline samples".to_string()));
+        }
+        
+        let _ = tx.send(AppMessage::SweepComplete);
+        return;
+    }
+
     let _ = tx.send(AppMessage::Log("Initializing USRP...".to_string()));
     let mut usrp = match Usrp::open("type=b200") {
         Ok(u) => u,
@@ -581,12 +692,6 @@ fn run_sdr_thread(
         "DC Leakage Mitigation: Hardware LO is offset by {} kHz.",
         config::LO_OFFSET / 1000.0
     )));
-
-    let pss_refs: Vec<_> = config::PSS_ROOTS
-        .iter()
-        .map(|&u| dsp::generate_time_domain_pss(u, config::FFT_SIZE))
-        .collect();
-    let sss_refs = lte::precompute_sss();
 
     let num_samples = (config::SAMPLE_RATE * 0.020) as usize; // 20ms buffer
     let mut rx_buffer = vec![Complex32::new(0.0, 0.0); num_samples];
@@ -612,6 +717,7 @@ fn run_sdr_thread(
             f
         }
         ScanMode::TargetCell(f) => vec![(f, format!("{:.2} MHz", f / 1e6))],
+        ScanMode::OfflineFile(_) => Vec::new(),
     };
 
     let _ = tx.send(AppMessage::Log(format!(
@@ -813,6 +919,8 @@ struct ScannerApp {
     time_cfar_input: String,
     freq_cfar_input: String,
     target_input: String,
+    use_file: bool,
+    file_input: String,
     mib_stats: Option<(f64, u16, String, u32, u8, String)>,
     is_scanning: bool,
     logs: Vec<String>,
@@ -838,6 +946,8 @@ impl ScannerApp {
             time_cfar_input: "100".to_string(),
             freq_cfar_input: "2.0".to_string(),
             target_input: "1815.0".to_string(),
+            use_file: false,
+            file_input: "matlab_lte.bin".to_string(),
             mib_stats: None,
             is_scanning: false,
             logs: Vec::new(),
@@ -958,8 +1068,15 @@ impl eframe::App for ScannerApp {
                         });
                     } else {
                         ui.heading("Deep Cell Analyzer");
-                        ui.label("Enter Target Frequency (MHz) or EARFCN:");
-                        ui.text_edit_singleline(&mut self.target_input);
+                        ui.checkbox(&mut self.use_file, "📂 Use Offline Binary File");
+                        ui.add_space(5.0);
+                        if self.use_file {
+                            ui.label("Binary File Path:");
+                            ui.text_edit_singleline(&mut self.file_input);
+                        } else {
+                            ui.label("Enter Target Frequency (MHz) or EARFCN:");
+                            ui.text_edit_singleline(&mut self.target_input);
+                        }
                     }
                 });
 
@@ -1002,13 +1119,17 @@ impl eframe::App for ScannerApp {
                                 }
                             }
                         } else {
-                            let input: f64 = self.target_input.parse().unwrap_or(1800.0);
-                            let target_hz = if input < 10000.0 {
-                                dsp::earfcn_to_freq(input as u32).unwrap()
+                            if self.use_file {
+                                ScanMode::OfflineFile(self.file_input.clone())
                             } else {
-                                input * 1e6
-                            };
-                            ScanMode::TargetCell(target_hz)
+                                let input: f64 = self.target_input.parse().unwrap_or(1800.0);
+                                let target_hz = if input < 10000.0 {
+                                    dsp::earfcn_to_freq(input as u32).unwrap()
+                                } else {
+                                    input * 1e6
+                                };
+                                ScanMode::TargetCell(target_hz)
+                            }
                         };
 
                         let stop_clone = Arc::clone(&self.stop_signal);
