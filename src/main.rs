@@ -265,7 +265,7 @@ pub mod lte {
         pss_peak_index: usize,
         n_id_2: usize,
         sss_refs: &[(Vec<Vec<Complex32>>, Vec<Vec<Complex32>>)],
-    ) -> (u16, f32) {
+    ) -> (u16, f32, bool) {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
 
@@ -308,6 +308,7 @@ pub mod lte {
         let base_sss_start = pss_peak_index.saturating_sub(FFT_SIZE + cp_len);
         let mut best_n_id_1 = 0;
         let mut max_corr = 0.0;
+        let mut is_subframe_0 = true;
         let (sf0_seqs, sf5_seqs) = &sss_refs[n_id_2];
 
         for offset in -2_isize..=2_isize {
@@ -345,6 +346,7 @@ pub mod lte {
                 if corr_sf0.re > max_corr {
                     max_corr = corr_sf0.re;
                     best_n_id_1 = n_id_1;
+                    is_subframe_0 = true;
                 }
 
                 let mut corr_sf5 = Complex32::new(0.0, 0.0);
@@ -354,11 +356,12 @@ pub mod lte {
                 if corr_sf5.re > max_corr {
                     max_corr = corr_sf5.re;
                     best_n_id_1 = n_id_1;
+                    is_subframe_0 = false;
                 }
             }
         }
 
-        (best_n_id_1 as u16, max_corr)
+        (best_n_id_1 as u16, max_corr, is_subframe_0)
     }
 
     pub fn prbs_gen(c_init: u32, len: usize) -> Vec<u8> {
@@ -681,7 +684,7 @@ fn run_sdr_thread(
         }
 
         if cell_found {
-            let (n_id_1, _) =
+            let (n_id_1, _, is_subframe_0) =
                 lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
             let final_n_id_1 = n_id_1;
             let pci = 3 * n_id_1 + (best_root_idx as u16);
@@ -697,19 +700,44 @@ fn run_sdr_thread(
                 drift
             )));
 
-            if let Some(const_pts) =
-                lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci)
-            {
-                let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+            let mut pss_peak_index_sf0 = pss_peak_index;
+            if !is_subframe_0 {
+                if pss_peak_index >= 9600 {
+                    pss_peak_index_sf0 = pss_peak_index - 9600;
+                    let _ = tx.send(AppMessage::Log(
+                        "[+] SSS at Subframe 5. Shifted back by 5 ms to Subframe 0.".to_string(),
+                    ));
+                } else {
+                    pss_peak_index_sf0 = pss_peak_index + 9600;
+                    let _ = tx.send(AppMessage::Log(
+                        "[+] SSS at Subframe 5. Shifted forward by 5 ms to Subframe 0.".to_string(),
+                    ));
+                }
+            } else {
+                let _ = tx.send(AppMessage::Log(
+                    "[+] SSS at Subframe 0. Timing aligned.".to_string(),
+                ));
+            }
 
-                let _ = tx.send(AppMessage::MibDecoded {
-                    freq_mhz: 0.0,
-                    pci,
-                    bandwidth: "Offline Decoded".to_string(),
-                    sfn: 0,
-                    antennas: 4,
-                    phich: "Offline".to_string(),
-                });
+            if pss_peak_index_sf0 + 1000 <= rx_buffer.len() {
+                if let Some(const_pts) =
+                    lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index_sf0, pci)
+                {
+                    let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+
+                    let _ = tx.send(AppMessage::MibDecoded {
+                        freq_mhz: 0.0,
+                        pci,
+                        bandwidth: "Offline Decoded".to_string(),
+                        sfn: 0,
+                        antennas: 4,
+                        phich: "Offline".to_string(),
+                    });
+                }
+            } else {
+                let _ = tx.send(AppMessage::Log(
+                    "[-] Not enough samples in buffer after subframe 0 PSS peak".to_string(),
+                ));
             }
         } else {
             let _ = tx.send(AppMessage::Log(
@@ -843,31 +871,56 @@ fn run_sdr_thread(
         }
 
         if cell_found {
-            let (n_id_1, _) =
+            let (n_id_1, _, is_subframe_0) =
                 lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
             final_n_id_1 = n_id_1;
             pci = 3 * n_id_1 + (best_root_idx as u16);
 
             if !is_sweep {
-                let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index);
-                let _ = tx.send(AppMessage::Log(format!(
-                    "[+] Applied CFO Correction. Phase drift: {:.4} rad/sample",
-                    drift
-                )));
+                let mut pss_peak_index_sf0 = pss_peak_index;
+                if !is_subframe_0 {
+                    if pss_peak_index >= 9600 {
+                        pss_peak_index_sf0 = pss_peak_index - 9600;
+                        let _ = tx.send(AppMessage::Log(
+                            "[+] SSS at Subframe 5. Shifted back by 5 ms to Subframe 0.".to_string(),
+                        ));
+                    } else {
+                        pss_peak_index_sf0 = pss_peak_index + 9600;
+                        let _ = tx.send(AppMessage::Log(
+                            "[+] SSS at Subframe 5. Shifted forward by 5 ms to Subframe 0.".to_string(),
+                        ));
+                    }
+                } else {
+                    let _ = tx.send(AppMessage::Log(
+                        "[+] SSS at Subframe 0. Timing aligned.".to_string(),
+                    ));
+                }
 
-                if let Some(const_pts) =
-                    lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index, pci)
-                {
-                    let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+                if pss_peak_index_sf0 + 1000 <= rx_buffer.len() {
+                    let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index_sf0);
+                    let _ = tx.send(AppMessage::Log(format!(
+                        "[+] Applied CFO Correction. Phase drift: {:.4} rad/sample",
+                        drift
+                    )));
 
-                    let _ = tx.send(AppMessage::MibDecoded {
-                        freq_mhz: freq / 1e6,
-                        pci,
-                        bandwidth: "Pending Decode...".to_string(),
-                        sfn: 0,
-                        antennas: 4,
-                        phich: "Pending".to_string(),
-                    });
+                    if let Some(const_pts) =
+                        lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index_sf0, pci)
+                    {
+                        let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+
+                        let _ = tx.send(AppMessage::MibDecoded {
+                            freq_mhz: freq / 1e6,
+                            pci,
+                            bandwidth: "Pending Decode...".to_string(),
+                            sfn: 0,
+                            antennas: 4,
+                            phich: "Pending".to_string(),
+                        });
+                    }
+                } else {
+                    let _ = tx.send(AppMessage::Log(
+                        "[-] Not enough samples in buffer after subframe 0 PSS peak".to_string(),
+                    ));
                 }
                 break;
             }
@@ -1294,4 +1347,77 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(|cc| Ok(Box::new(ScannerApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use num_complex::Complex32;
+    use std::io::Read;
+
+    #[test]
+    fn test_matlab_lte_sync() {
+        let pss_refs: Vec<_> = config::PSS_ROOTS
+            .iter()
+            .map(|&u| dsp::generate_time_domain_pss(u, config::FFT_SIZE))
+            .collect();
+        let sss_refs = lte::precompute_sss();
+
+        let mut file = std::fs::File::open("matlab_lte.bin").expect("failed to open matlab_lte.bin");
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).expect("failed to read");
+
+        let mut rx_buffer = Vec::new();
+        for chunk in bytes.chunks_exact(8) {
+            let re = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let im = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            rx_buffer.push(Complex32::new(re, im));
+        }
+
+        assert!(!rx_buffer.is_empty());
+
+        let mut cell_found = false;
+        let mut highest_magnitude = 0.0;
+        let mut best_root_idx = 0;
+        let mut pss_peak_index = 0;
+
+        for (i, pss_ref) in pss_refs.iter().enumerate() {
+            if let Some((peak_idx, magnitude)) =
+                dsp::find_pss_peak(&rx_buffer, pss_ref, 6.0, 100)
+            {
+                if magnitude >= highest_magnitude {
+                    highest_magnitude = magnitude;
+                    best_root_idx = i;
+                    pss_peak_index = peak_idx;
+                    cell_found = true;
+                }
+            }
+        }
+
+        assert!(cell_found, "Should find a cell in matlab_lte.bin");
+        println!("[TEST] Found PSS peak at {}, magnitude {}, root index {}", pss_peak_index, highest_magnitude, best_root_idx);
+
+        let (n_id_1, max_corr, is_subframe_0) =
+            lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
+
+        println!("[TEST] SSS decoded: N_ID_1 = {}, max_corr = {}, is_subframe_0 = {}", n_id_1, max_corr, is_subframe_0);
+        let pci = 3 * n_id_1 + (best_root_idx as u16);
+        assert_eq!(pci, 0, "matlab_lte.bin should have PCI 0");
+
+        let mut pss_peak_index_sf0 = pss_peak_index;
+        if !is_subframe_0 {
+            if pss_peak_index >= 9600 {
+                pss_peak_index_sf0 = pss_peak_index - 9600;
+            } else {
+                pss_peak_index_sf0 = pss_peak_index + 9600;
+            }
+        }
+
+        // Check if we can successfully extract the PBCH constellation
+        let const_pts = lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index_sf0, pci);
+        assert!(const_pts.is_some(), "Should extract PBCH constellation at subframe 0");
+        let pts = const_pts.unwrap();
+        println!("[TEST] PBCH constellation points: {}", pts.len());
+        assert_eq!(pts.len(), 240, "PBCH should have exactly 240 constellation symbols for normal CP");
+    }
 }
