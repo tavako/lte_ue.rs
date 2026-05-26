@@ -10,8 +10,8 @@
 clear; clc;
 
 %% 1. Configuration Switches
-enable_multipath = false;     % Toggle multipath frequency-selective fading (true/false)
-enable_noise     = false;     % Toggle minor AWGN noise floor (true/false)
+enable_multipath = true;     % Toggle multipath frequency-selective fading (true/false)
+enable_noise     = true;     % Toggle minor AWGN noise floor (true/false)
 pci              = 0;        % Physical Cell ID (PCI)
 
 %% 2. Configure LTE Cell using LTE Toolbox
@@ -62,7 +62,7 @@ subframe_grid(pbchInd) = pbchPrecoded;
 %% 4. OFDM Modulation to Time Domain
 % lteOFDMModulate performs IFFT, scaling, and Cyclic Prefix insertion.
 % Output dimensions: [N_samples, N_ports] = [1920, 4]
-[time_waveform, info] = lteOFDMModulate(enb, subframe_grid, 0);
+[time_waveform, info] = lteOFDMModulate(enb, subframe_grid, 5);
 Fs = info.SamplingRate;      % Standard 1.92 MHz sample rate
 
 %% 5. Replicate to form 20ms Frame
@@ -97,10 +97,23 @@ else
     % Flat AWGN channel: direct sum of the four port streams (identity channels, h = 1.0)
     rx_signal = tx0 + tx1 + tx2 + tx3;
 end
+target_snr_db = 20; % <--- CHANGE THIS TO 10, 5, OR 3 DEPENDING ON YOUR TEST
+    
+    % 1. Measure the actual empirical power of your generated signal
+    P_signal = mean(abs(rx_signal).^2); 
+    
+    % 2. Convert target SNR from dB to linear scale
+    snr_linear = 10^(target_snr_db / 10);
+    
+    % 3. Calculate total required noise power
+    P_noise_required = P_signal / snr_linear;
+    
+    % 4. Calculate amplitude multiplier (accounting for complex noise variance of 2)
+    noise_multiplier = sqrt(P_noise_required / 2);
 
 % Add AWGN thermal noise floor
 if enable_noise
-    noise = (randn(length(rx_signal), 1) + 1i * randn(length(rx_signal), 1)) * 0.015;
+    noise = (randn(length(rx_signal), 1) + 1i * randn(length(rx_signal), 1)) * noise_multiplier;
     rx_signal = rx_signal + noise;
 end
 
