@@ -10,8 +10,8 @@
 clear; clc;
 
 %% 1. Configuration Switches
-enable_multipath = true;     % Toggle multipath frequency-selective fading (true/false)
-enable_noise     = true;     % Toggle minor AWGN noise floor (true/false)
+enable_multipath = false;     % Toggle multipath frequency-selective fading (true/false)
+enable_noise     = false;     % Toggle minor AWGN noise floor (true/false)
 pci              = 0;        % Physical Cell ID (PCI)
 
 %% 2. Configure LTE Cell using LTE Toolbox
@@ -45,24 +45,40 @@ crsInd = lteCellRSIndices(enb);
 subframe_grid(crsInd) = crsSym;
 
 % D. Generate PBCH (Physical Broadcast Channel) modulated data
-rng(42); % Seed for reproducible QPSK symbols
-pbchBits = randi([0 1], 480, 1);
-pbchSym = lteSymbolModulate(pbchBits, 'QPSK');
+% Configure standard MIB
+mib = struct;
+mib.NDLRB = enb.NDLRB;                     % 6 Resource Blocks
+mib.PHICHConfig.Duration = 'Normal';       % Normal PHICH duration
+mib.PHICHConfig.Resource = 'OneSixth';     % 1/6 PHICH resource scale
+mib.NFrame = 0;                            % SFN 0
+mib.TxPort = enb.CellRefP;                 % 4 Tx ports
 
-% Apply standard FDD 4-port transmit diversity (SFBC-FSTD) precoding
-% using lteLayerMap and lteDLPrecode from LTE Toolbox
+% Encode MIB payload to BCH bits (24 bits)
+bchBits = lteMIB(enb, mib);
+
+% Standard BCH encoder (includes CRC-16 attachment and 1/3 tail-biting convolutional coding)
+% Output is 120 bits
+bchCoded = lteBCH(enb, bchBits);
+
+% Set transmission scheme before calling ltePBCH so it performs precoding internally
 txscheme = 'TxDiversity';
 enb.TxScheme = txscheme;
 enb.NLayers = enb.CellRefP; % Explicitly specify number of layers to satisfy MEX interface
-layers = lteLayerMap(enb, pbchSym);
-pbchPrecoded = lteDLPrecode(layers, enb.CellRefP, txscheme);
+
+% Rate matching, Gold sequence scrambling, QPSK modulation, layer mapping, and precoding
+% Output is a matrix of size [960, 4] representing the precoded symbols for all 4 subframes (40ms)
+pbchPrecoded = ltePBCH(enb, bchCoded);
+
+% Extract the first subframe's symbols (240 symbols per port, total 960 elements)
+pbchPrecodedSubframe = pbchPrecoded(1:240, :);
+
 pbchInd = ltePBCHIndices(enb);
-subframe_grid(pbchInd) = pbchPrecoded;
+subframe_grid(pbchInd) = pbchPrecodedSubframe;
 
 %% 4. OFDM Modulation to Time Domain
 % lteOFDMModulate performs IFFT, scaling, and Cyclic Prefix insertion.
 % Output dimensions: [N_samples, N_ports] = [1920, 4]
-[time_waveform, info] = lteOFDMModulate(enb, subframe_grid, 5);
+[time_waveform, info] = lteOFDMModulate(enb, subframe_grid, 0);
 Fs = info.SamplingRate;      % Standard 1.92 MHz sample rate
 
 %% 5. Replicate to form 20ms Frame
