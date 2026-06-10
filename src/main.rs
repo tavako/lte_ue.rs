@@ -80,5 +80,32 @@ mod tests {
         let pts = const_pts.unwrap();
         println!("[TEST] PBCH constellation points: {}", pts.len());
         assert_eq!(pts.len(), 240, "PBCH should have exactly 240 constellation symbols for normal CP");
+
+        // Decode MIB and check results
+        let mib_opt = lte::decode_mib(&rx_buffer, pss_peak_index_sf0, pci, is_subframe_0);
+        assert!(mib_opt.is_some(), "Should decode MIB successfully");
+        let mib = mib_opt.unwrap();
+        println!("[TEST] Decoded MIB: {:?}", mib);
+        assert_eq!(mib.bandwidth, "1.4 MHz (6 PRB)");
+        assert_eq!(mib.sfn, 0);
+        assert_eq!(mib.antennas, 4);
+        assert_eq!(mib.phich, "Normal, Resource: 1/6");
+    }
+
+    #[test]
+    fn test_rate_recover_debug() {
+        let mut full_input = vec![0.0f32; 1920];
+        let llr_test = vec![1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0];
+        let scram_seq = lte::prbs_gen(0, 1920);
+        let mut descrambled_llr = vec![0.0f32; 480];
+        for i in 0..20 {
+            let coef = if scram_seq[i] == 0 { 1.0 } else { -1.0 };
+            descrambled_llr[i] = llr_test[i] * coef;
+        }
+        full_input[0..480].copy_from_slice(&descrambled_llr);
+        
+        let out_conv = lte::rate_recover_convolutional(&full_input, 120);
+        
+        println!("Rust convolutional rate recovery first 20: {:?}", &out_conv[0..20]);
     }
 }

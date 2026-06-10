@@ -140,14 +140,22 @@ pub fn run_sdr_thread(
                 {
                     let _ = tx.send(AppMessage::PbchConstellation(const_pts));
 
-                    let _ = tx.send(AppMessage::MibDecoded {
-                        freq_mhz: 0.0,
-                        pci,
-                        bandwidth: "Offline Decoded".to_string(),
-                        sfn: 0,
-                        antennas: 4,
-                        phich: "Offline".to_string(),
-                    });
+                    if let Some(mib) = lte::decode_mib(&rx_buffer, pss_peak_index_sf0, pci, is_subframe_0) {
+                        let _ = tx.send(AppMessage::MibDecoded {
+                            freq_mhz: 0.0,
+                            pci,
+                            bandwidth: mib.bandwidth.clone(),
+                            sfn: mib.sfn,
+                            antennas: mib.antennas,
+                            phich: mib.phich.clone(),
+                        });
+                        let _ = tx.send(AppMessage::Log(format!(
+                            "[+] Decoded MIB: BW={}, SFN={}, Ports={}",
+                            mib.bandwidth, mib.sfn, mib.antennas
+                        )));
+                    } else {
+                        let _ = tx.send(AppMessage::Log("[-] MIB Decoding failed (CRC mismatch)".to_string()));
+                    }
                 }
             } else {
                 let _ = tx.send(AppMessage::Log(
@@ -323,14 +331,22 @@ pub fn run_sdr_thread(
                     {
                         let _ = tx.send(AppMessage::PbchConstellation(const_pts));
 
-                        let _ = tx.send(AppMessage::MibDecoded {
-                            freq_mhz: freq / 1e6,
-                            pci,
-                            bandwidth: "Pending Decode...".to_string(),
-                            sfn: 0,
-                            antennas: 4,
-                            phich: "Pending".to_string(),
-                        });
+                        if let Some(mib) = lte::decode_mib(&rx_buffer, pss_peak_index_sf0, pci, is_subframe_0) {
+                            let _ = tx.send(AppMessage::MibDecoded {
+                                freq_mhz: freq / 1e6,
+                                pci,
+                                bandwidth: mib.bandwidth.clone(),
+                                sfn: mib.sfn,
+                                antennas: mib.antennas,
+                                phich: mib.phich.clone(),
+                            });
+                            let _ = tx.send(AppMessage::Log(format!(
+                                "[+] Decoded MIB: BW={}, SFN={}, Ports={}",
+                                mib.bandwidth, mib.sfn, mib.antennas
+                            )));
+                        } else {
+                            let _ = tx.send(AppMessage::Log("[-] MIB Decoding failed (CRC mismatch)".to_string()));
+                        }
                     }
                 } else {
                     let _ = tx.send(AppMessage::Log(
