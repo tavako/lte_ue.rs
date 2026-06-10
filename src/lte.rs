@@ -1,7 +1,7 @@
+use crate::config::{FFT_SIZE, SSS_GROUPS};
 use num_complex::Complex32;
 use rustfft::FftPlanner;
 use std::f32::consts::PI;
-use crate::config::{FFT_SIZE, SSS_GROUPS};
 
 pub fn precompute_sss() -> Vec<(Vec<Vec<Complex32>>, Vec<Vec<Complex32>>)> {
     let mut x = vec![0; 31];
@@ -147,8 +147,9 @@ pub fn extract_sss(
             for n in 0..62 {
                 corr_sf0 += sss_eq[n] * sf0_seqs[n_id_1][n];
             }
-            if corr_sf0.re > max_corr {
-                max_corr = corr_sf0.re;
+            let corr_sf0_mag = corr_sf0.norm();
+            if corr_sf0_mag > max_corr {
+                max_corr = corr_sf0_mag;
                 best_n_id_1 = n_id_1;
                 is_subframe_0 = true;
             }
@@ -157,8 +158,9 @@ pub fn extract_sss(
             for n in 0..62 {
                 corr_sf5 += sss_eq[n] * sf5_seqs[n_id_1][n];
             }
-            if corr_sf5.re > max_corr {
-                max_corr = corr_sf5.re;
+            let corr_sf5_mag = corr_sf5.norm();
+            if corr_sf5_mag > max_corr {
+                max_corr = corr_sf5_mag;
                 best_n_id_1 = n_id_1;
                 is_subframe_0 = false;
             }
@@ -271,6 +273,7 @@ pub fn extract_pbch_equalized_symbols(
     rx_buffer: &[Complex32],
     pss_index: usize,
     pci: u16,
+    nof_ports: usize,
 ) -> Option<Vec<Complex32>> {
     let fft_size = FFT_SIZE;
     let mut planner = FftPlanner::new();
@@ -303,40 +306,68 @@ pub fn extract_pbch_equalized_symbols(
 
     let h0_sym7 = estimate_h_sym(&symbols_fft[0], pci, 1, 0, 0);
     let h0_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 0);
-    let h1_sym7 = estimate_h_sym(&symbols_fft[0], pci, 1, 0, 1);
-    let h1_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 1);
-
-    let h2_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 2);
-    let h3_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 3);
-
     let mut h0 = vec![Vec::new(); 4];
-    let mut h1 = vec![Vec::new(); 4];
     for k in 0..72 {
         h0[0].push(h0_sym7[k]);
         h0[1].push(h0_sym7[k] * 0.75 + h0_sym11[k] * 0.25);
         h0[2].push(h0_sym7[k] * 0.50 + h0_sym11[k] * 0.50);
         h0[3].push(h0_sym7[k] * 0.25 + h0_sym11[k] * 0.75);
-
-        h1[0].push(h1_sym7[k]);
-        h1[1].push(h1_sym7[k] * 0.75 + h1_sym11[k] * 0.25);
-        h1[2].push(h1_sym7[k] * 0.50 + h1_sym11[k] * 0.50);
-        h1[3].push(h1_sym7[k] * 0.25 + h1_sym11[k] * 0.75);
     }
-    let h2 = vec![
-        h2_sym8.clone(),
-        h2_sym8.clone(),
-        h2_sym8.clone(),
-        h2_sym8.clone(),
-    ];
-    let h3 = vec![
-        h3_sym8.clone(),
-        h3_sym8.clone(),
-        h3_sym8.clone(),
-        h3_sym8.clone(),
-    ];
+
+    let mut h1 = vec![Vec::new(); 4];
+    if nof_ports >= 2 {
+        let h1_sym7 = estimate_h_sym(&symbols_fft[0], pci, 1, 0, 1);
+        let h1_sym11 = estimate_h_sym(&symbols_fft[4], pci, 1, 4, 1);
+        for k in 0..72 {
+            h1[0].push(h1_sym7[k]);
+            h1[1].push(h1_sym7[k] * 0.75 + h1_sym11[k] * 0.25);
+            h1[2].push(h1_sym7[k] * 0.50 + h1_sym11[k] * 0.50);
+            h1[3].push(h1_sym7[k] * 0.25 + h1_sym11[k] * 0.75);
+        }
+    }
+
+    let mut h2 = vec![Vec::new(); 4];
+    let mut h3 = vec![Vec::new(); 4];
+    if nof_ports == 4 {
+        if pss_index < 685 {
+            return None;
+        }
+        let start_of_sym1 = pss_index - 685;
+        if start_of_sym1 + fft_size > rx_buffer.len() {
+            return None;
+        }
+        let mut sym1_buf = rx_buffer[start_of_sym1..start_of_sym1 + fft_size].to_vec();
+        fft.process(&mut sym1_buf);
+        let mut res_sym1 = Vec::with_capacity(72);
+        for i in (fft_size - 36)..fft_size {
+            res_sym1.push(sym1_buf[i]);
+        }
+        for i in 1..=36 {
+            res_sym1.push(sym1_buf[i]);
+        }
+
+        let h2_sym1 = estimate_h_sym(&res_sym1, pci, 0, 1, 2);
+        let h3_sym1 = estimate_h_sym(&res_sym1, pci, 0, 1, 3);
+
+        let h2_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 2);
+        let h3_sym8 = estimate_h_sym(&symbols_fft[1], pci, 1, 1, 3);
+
+        for k in 0..72 {
+            // Linear interpolation/extrapolation between slot 0 symbol 1 (idx 1) and slot 1 symbol 1 (idx 8)
+            // PBCH symbols are at idx 7, 8, 9, 10
+            h2[0].push(h2_sym1[k] * (1.0 / 7.0) + h2_sym8[k] * (6.0 / 7.0));
+            h2[1].push(h2_sym8[k]);
+            h2[2].push(h2_sym1[k] * (-1.0 / 7.0) + h2_sym8[k] * (8.0 / 7.0));
+            h2[3].push(h2_sym1[k] * (-2.0 / 7.0) + h2_sym8[k] * (9.0 / 7.0));
+
+            h3[0].push(h3_sym1[k] * (1.0 / 7.0) + h3_sym8[k] * (6.0 / 7.0));
+            h3[1].push(h3_sym8[k]);
+            h3[2].push(h3_sym1[k] * (-1.0 / 7.0) + h3_sym8[k] * (8.0 / 7.0));
+            h3[3].push(h3_sym1[k] * (-2.0 / 7.0) + h3_sym8[k] * (9.0 / 7.0));
+        }
+    }
 
     let mut equalized = Vec::new();
-    let mut pair_idx = 0;
     let v_shift = (pci % 6) as usize;
 
     for s in 0..4 {
@@ -353,44 +384,85 @@ pub fn extract_pbch_equalized_symbols(
             }
         }
 
-        for chunk in available.chunks_exact(2) {
-            let k0 = chunk[0];
-            let k1 = chunk[1];
-
-            let y0 = symbols_fft[s][k0];
-            let y1 = symbols_fft[s][k1];
-
-            if pair_idx % 2 == 0 {
-                let h00 = h0[s][k0];
-                let h20 = h2[s][k0];
-
-                let x0_est = h00.conj() * y0 + h20 * y1.conj();
-                let x1_est = h00.conj() * y1 - h20 * y0.conj();
-                let denom = h00.norm_sqr() + h20.norm_sqr() + 1e-9;
-                equalized.push(x0_est * std::f32::consts::SQRT_2 / denom);
-                equalized.push(x1_est * std::f32::consts::SQRT_2 / denom);
-            } else {
-                let h10 = h1[s][k0];
-                let h30 = h3[s][k0];
-
-                let x0_est = h10.conj() * y0 + h30 * y1.conj();
-                let x1_est = h10.conj() * y1 - h30 * y0.conj();
-                let denom = h10.norm_sqr() + h30.norm_sqr() + 1e-9;
-                equalized.push(x0_est * std::f32::consts::SQRT_2 / denom);
-                equalized.push(x1_est * std::f32::consts::SQRT_2 / denom);
+        if nof_ports == 1 {
+            for &k in &available {
+                let y = symbols_fft[s][k];
+                let h00 = h0[s][k];
+                let denom = h00.norm_sqr() + 1e-5;
+                equalized.push(y * h00.conj() / denom);
             }
-            pair_idx += 1;
+        } else if nof_ports == 2 {
+            for chunk in available.chunks_exact(2) {
+                let k0 = chunk[0];
+                let k1 = chunk[1];
+
+                let y0 = symbols_fft[s][k0];
+                let y1 = symbols_fft[s][k1];
+
+                let h00 = h0[s][k0];
+                let h01 = h0[s][k1];
+                let h10 = h1[s][k0];
+                let h11 = h1[s][k1];
+
+                let hh = h00.norm_sqr() + h11.norm_sqr() + 1e-9;
+                let x0_est = h00.conj() * y0 + h11 * y1.conj();
+                let x1_est = -h10 * y0.conj() + h01.conj() * y1;
+
+                equalized.push(x0_est * std::f32::consts::SQRT_2 / hh);
+                equalized.push(x1_est * std::f32::consts::SQRT_2 / hh);
+            }
+        } else {
+            let mut pair_idx = 0;
+            for chunk in available.chunks_exact(2) {
+                let k0 = chunk[0];
+                let k1 = chunk[1];
+
+                let y0 = symbols_fft[s][k0];
+                let y1 = symbols_fft[s][k1];
+
+                if pair_idx % 2 == 0 {
+                    let h00 = h0[s][k0];
+                    let h20 = h2[s][k0];
+                    let h01 = h0[s][k1];
+                    let h21 = h2[s][k1];
+
+                    let x0_est = h00.conj() * y0 + h21 * y1.conj();
+                    let denom_x0 = h00.norm_sqr() + h21.norm_sqr() + 1e-9;
+
+                    let x1_est = -h20 * y0.conj() + h01.conj() * y1;
+                    let denom_x1 = h20.norm_sqr() + h01.norm_sqr() + 1e-9;
+
+                    equalized.push(x0_est * std::f32::consts::SQRT_2 / denom_x0);
+                    equalized.push(x1_est * std::f32::consts::SQRT_2 / denom_x1);
+                } else {
+                    let h10 = h1[s][k0];
+                    let h30 = h3[s][k0];
+                    let h11 = h1[s][k1];
+                    let h31 = h3[s][k1];
+
+                    let x0_est = h10.conj() * y0 + h31 * y1.conj();
+                    let denom_x0 = h10.norm_sqr() + h31.norm_sqr() + 1e-9;
+
+                    let x1_est = -h30 * y0.conj() + h11.conj() * y1;
+                    let denom_x1 = h30.norm_sqr() + h11.norm_sqr() + 1e-9;
+
+                    equalized.push(x0_est * std::f32::consts::SQRT_2 / denom_x0);
+                    equalized.push(x1_est * std::f32::consts::SQRT_2 / denom_x1);
+                }
+                pair_idx += 1;
+            }
         }
     }
     Some(equalized)
 }
 
-pub fn extract_pbch_constellation_4port(
+pub fn extract_pbch_constellation(
     rx_buffer: &[Complex32],
     pss_index: usize,
     pci: u16,
+    nof_ports: usize,
 ) -> Option<Vec<[f64; 2]>> {
-    let equalized = extract_pbch_equalized_symbols(rx_buffer, pss_index, pci)?;
+    let equalized = extract_pbch_equalized_symbols(rx_buffer, pss_index, pci, nof_ports)?;
     let const_pts = equalized
         .iter()
         .map(|sym| {
@@ -399,6 +471,14 @@ pub fn extract_pbch_constellation_4port(
         })
         .collect();
     Some(const_pts)
+}
+
+pub fn extract_pbch_constellation_4port(
+    rx_buffer: &[Complex32],
+    pss_index: usize,
+    pci: u16,
+) -> Option<Vec<[f64; 2]>> {
+    extract_pbch_constellation(rx_buffer, pss_index, pci, 4)
 }
 
 pub fn qpsk_soft_demodulate(equalized: &[Complex32], swap_iq: bool) -> Vec<f32> {
@@ -427,12 +507,12 @@ pub fn descramble_llrs(llr: &mut [f32], pci: u16) {
 pub fn rate_recover_convolutional(input_seq: &[f32], out_len: usize) -> Vec<f32> {
     let ncols = 32;
     let perm_cc = [
-        1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
-        0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+        1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31, 0, 16, 8, 24, 4, 20, 12, 28, 2,
+        18, 10, 26, 6, 22, 14, 30,
     ];
     let perm_cc_inv = [
-        16, 0, 24, 8, 20, 4, 28, 12, 18, 2, 26, 10, 22, 6, 30, 14,
-        17, 1, 25, 9, 21, 5, 29, 13, 19, 3, 27, 11, 23, 7, 31, 15,
+        16, 0, 24, 8, 20, 4, 28, 12, 18, 2, 26, 10, 22, 6, 30, 14, 17, 1, 25, 9, 21, 5, 29, 13, 19,
+        3, 27, 11, 23, 7, 31, 15,
     ];
 
     let nrows = (out_len / 3 - 1) / ncols + 1;
@@ -490,7 +570,10 @@ struct TrellisTransition {
 }
 
 fn build_trellis() -> [[TrellisTransition; 2]; 64] {
-    let mut trellis = [[TrellisTransition { next_state: 0, outputs: [0; 3] }; 2]; 64];
+    let mut trellis = [[TrellisTransition {
+        next_state: 0,
+        outputs: [0; 3],
+    }; 2]; 64];
     for p in 0..64 {
         let m1 = (p >> 5) & 1;
         let m2 = (p >> 4) & 1;
@@ -607,9 +690,9 @@ pub fn check_crc(bits: &[u8]) -> Option<u8> {
         crc_reg[15] = 0;
 
         if feedback == 1 {
-            crc_reg[4] ^= 1;   // x^12
-            crc_reg[11] ^= 1;  // x^5
-            crc_reg[15] ^= 1;  // 1
+            crc_reg[4] ^= 1; // x^12
+            crc_reg[11] ^= 1; // x^5
+            crc_reg[15] ^= 1; // 1
         }
     }
 
@@ -652,7 +735,11 @@ pub fn unpack_mib(bits: &[u8], _is_subframe_0: bool) -> MibResult {
     };
 
     let phich_dur_val = bits[3];
-    let phich_dur = if phich_dur_val == 1 { "Extended" } else { "Normal" };
+    let phich_dur = if phich_dur_val == 1 {
+        "Extended"
+    } else {
+        "Normal"
+    };
 
     let phich_res_val = ((bits[4] as usize) << 1) | (bits[5] as usize);
     let phich_res = match phich_res_val {
@@ -678,51 +765,114 @@ pub fn unpack_mib(bits: &[u8], _is_subframe_0: bool) -> MibResult {
     }
 }
 
+pub fn check_crc_for_port(bits: &[u8], nof_ports: usize) -> Option<u8> {
+    if bits.len() != 40 {
+        return None;
+    }
+    let mib_payload = &bits[0..24];
+    let rx_crc = &bits[24..40];
+
+    let mut crc_reg = [0u8; 16];
+    let mut padded_bits = vec![0u8; 40];
+    padded_bits[0..24].copy_from_slice(mib_payload);
+
+    for i in 0..24 {
+        let feedback = padded_bits[i] ^ crc_reg[0];
+        for j in 0..15 {
+            crc_reg[j] = crc_reg[j + 1];
+        }
+        crc_reg[15] = 0;
+
+        if feedback == 1 {
+            crc_reg[3] ^= 1; // x^12
+            crc_reg[10] ^= 1; // x^5
+            crc_reg[15] ^= 1; // 1
+        }
+    }
+
+    let mask = match nof_ports {
+        1 => vec![0u8; 16],
+        2 => vec![1u8; 16],
+        4 => vec![0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+        _ => return None,
+    };
+
+    let mut masked_crc = [0u8; 16];
+    for j in 0..16 {
+        masked_crc[j] = crc_reg[j] ^ mask[j];
+    }
+    if masked_crc == rx_crc {
+        return Some(nof_ports as u8);
+    }
+    None
+}
+
+pub fn decode_mib_with_constellation(
+    rx_buffer: &[Complex32],
+    pss_index: usize,
+    pci: u16,
+    is_subframe_0: bool,
+) -> Option<(MibResult, Vec<[f64; 2]>)> {
+    let nof_ports = 4;
+    let equalized = extract_pbch_equalized_symbols(rx_buffer, pss_index, pci, nof_ports)?;
+    let scram_seq = prbs_gen(pci as u32, 1920);
+
+    for &swap_val in &[false, true] {
+        let llr = qpsk_soft_demodulate(&equalized, swap_val);
+
+        for &sign_val in &[-1.0f32, 1.0f32] {
+            for &frame_idx in &[0, 1, 2, 3] {
+                let mut descrambled = llr.clone();
+                if sign_val != 1.0 {
+                    for x in &mut descrambled {
+                        *x *= sign_val;
+                    }
+                }
+
+                // Descramble using scram_seq starting at frame_idx * 480
+                for i in 0..480 {
+                    let c_i = scram_seq[frame_idx * 480 + i];
+                    let coef = if c_i == 0 { 1.0 } else { -1.0 };
+                    descrambled[i] *= coef;
+                }
+
+                let mut full_input = vec![0.0f32; 1920];
+                full_input[frame_idx * 480..(frame_idx + 1) * 480]
+                    .copy_from_slice(&descrambled[0..480]);
+
+                let rm_output = rate_recover_convolutional(&full_input, 120);
+
+                let decoded_bits = viterbi_decode_tail_biting(&rm_output);
+
+                let crc_res = check_crc_for_port(&decoded_bits, nof_ports);
+                if let Some(antennas) = crc_res {
+                    println!("[RUST DECODE SUCCESS] swap_val: {}, sign_val: {}, frame_idx: {}, antennas: {}", swap_val, sign_val, frame_idx, antennas);
+                    println!("[RUST DECODE SUCCESS] bits: {:?}", decoded_bits);
+                    let mut mib = unpack_mib(&decoded_bits, is_subframe_0);
+                    mib.antennas = antennas;
+                    mib.sfn += frame_idx as u32;
+
+                    let const_pts = equalized
+                        .iter()
+                        .map(|sym| {
+                            let s = sym / std::f32::consts::SQRT_2;
+                            [s.re as f64, s.im as f64]
+                        })
+                        .collect();
+
+                    return Some((mib, const_pts));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn decode_mib(
     rx_buffer: &[Complex32],
     pss_index: usize,
     pci: u16,
     is_subframe_0: bool,
 ) -> Option<MibResult> {
-    let equalized = extract_pbch_equalized_symbols(rx_buffer, pss_index, pci)?;
-
-    println!("[RUST-DEBUG] First 5 equalized symbols: {:?}", &equalized[0..5]);
-
-    for &swap_val in &[false, true] {
-        let llr = qpsk_soft_demodulate(&equalized, swap_val);
-
-        if !swap_val {
-            println!("[RUST-DEBUG] First 20 raw LLRs (swap=false): {:?}", &llr[0..20]);
-        }
-
-        for &sign_val in &[-1.0f32, 1.0f32] {
-            let mut descrambled = llr.clone();
-            if sign_val != 1.0 {
-                for x in &mut descrambled {
-                    *x *= sign_val;
-                }
-            }
-
-            descramble_llrs(&mut descrambled, pci);
-
-            let mut full_input = vec![0.0f32; 1920];
-            full_input[0..480].copy_from_slice(&descrambled[0..480]);
-
-            let rm_output = rate_recover_convolutional(&full_input, 120);
-
-            let decoded_bits = viterbi_decode_tail_biting(&rm_output);
-
-            let crc_res = check_crc(&decoded_bits);
-            println!("[RUST-DEBUG] swap={}, sign={} -> Decoded bits: {:?}", swap_val, sign_val, &decoded_bits[0..40]);
-            println!("[RUST-DEBUG] swap={}, sign={} -> check_crc: {:?}", swap_val, sign_val, crc_res);
-
-            if let Some(antennas) = crc_res {
-                let mut mib = unpack_mib(&decoded_bits, is_subframe_0);
-                mib.antennas = antennas;
-                return Some(mib);
-            }
-        }
-    }
-
-    None
+    decode_mib_with_constellation(rx_buffer, pss_index, pci, is_subframe_0).map(|(mib, _)| mib)
 }

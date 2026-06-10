@@ -78,7 +78,7 @@ subframe_grid(pbchInd) = pbchPrecodedSubframe;
 %% 4. OFDM Modulation to Time Domain
 % lteOFDMModulate performs IFFT, scaling, and Cyclic Prefix insertion.
 % Output dimensions: [N_samples, N_ports] = [1920, 4]
-[time_waveform, info] = lteOFDMModulate(enb, subframe_grid, 0);
+[time_waveform, info] = lteOFDMModulate(enb, subframe_grid, 5);
 Fs = info.SamplingRate;      % Standard 1.92 MHz sample rate
 
 %% 5. Replicate to form 20ms Frame

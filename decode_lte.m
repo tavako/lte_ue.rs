@@ -24,7 +24,7 @@ SF_LEN_SAMPLES = SLOT_LEN_SAMPLES * 2; % 1920 samples
 fprintf('=== LTE MIB Step-by-Step Receiver ===\n');
 
 %% 2. Load Time-Domain Baseband Signal
-filename = 'matlab_lte.bin';
+filename = 'recent_samples.bin';
 if ~exist(filename, 'file')
     error('Could not find input file "%s". Run generate_mock_lte.m first.', filename);
 end
@@ -181,15 +181,15 @@ for n_id_1 = 0:167
     
     % Correlate
     corr0 = sum(sss_eq .* d_sf0);
-    if real(corr0) > max_sss_corr
-        max_sss_corr = real(corr0);
+    if abs(corr0) > max_sss_corr
+        max_sss_corr = abs(corr0);
         best_n_id_1 = n_id_1;
         is_subframe_0 = true;
     end
     
     corr5 = sum(sss_eq .* d_sf5);
-    if real(corr5) > max_sss_corr
-        max_sss_corr = real(corr5);
+    if abs(corr5) > max_sss_corr
+        max_sss_corr = abs(corr5);
         best_n_id_1 = n_id_1;
         is_subframe_0 = false;
     end
@@ -339,24 +339,28 @@ for j = 0:59
     y1 = rx_syms(idx1);
     h00 = h_pbch(idx0, 1);
     h20 = h_pbch(idx0, 3);
+    h01 = h_pbch(idx1, 1);
+    h21 = h_pbch(idx1, 3);
     
-    denom = abs(h00)^2 + abs(h20)^2 + 1e-9;
-    equalized_symbols(idx0) = (conj(h00) * y0 + h20 * conj(y1)) / denom;
-    equalized_symbols(idx1) = (conj(h20) * y0 - h00 * conj(y1)) / denom;
-    % Correct sign of real part for the second symbol of the pair
-    equalized_symbols(idx1) = -real(equalized_symbols(idx1)) + 1i * imag(equalized_symbols(idx1));
+    denom_even_x0 = abs(h00)^2 + abs(h21)^2 + 1e-9;
+    denom_even_x1 = abs(h20)^2 + abs(h01)^2 + 1e-9;
+    
+    equalized_symbols(idx0) = (conj(h00) * y0 + h21 * conj(y1)) / denom_even_x0;
+    equalized_symbols(idx1) = (-h20 * conj(y0) + conj(h01) * y1) / denom_even_x1;
     
     % Odd pair (Port 1 and Port 3)
     y2 = rx_syms(idx2);
     y3 = rx_syms(idx3);
     h10 = h_pbch(idx2, 2);
     h30 = h_pbch(idx2, 4);
+    h11 = h_pbch(idx3, 2);
+    h31 = h_pbch(idx3, 4);
     
-    denom = abs(h10)^2 + abs(h30)^2 + 1e-9;
-    equalized_symbols(idx2) = (conj(h10) * y2 + h30 * conj(y3)) / denom;
-    equalized_symbols(idx3) = (conj(h30) * y2 - h10 * conj(y3)) / denom;
-    % Correct sign of real part for the second symbol of the pair
-    equalized_symbols(idx3) = -real(equalized_symbols(idx3)) + 1i * imag(equalized_symbols(idx3));
+    denom_odd_x2 = abs(h10)^2 + abs(h31)^2 + 1e-9;
+    denom_odd_x3 = abs(h30)^2 + abs(h11)^2 + 1e-9;
+    
+    equalized_symbols(idx2) = (conj(h10) * y2 + h31 * conj(y3)) / denom_odd_x2;
+    equalized_symbols(idx3) = (-h30 * conj(y2) + conj(h11) * y3) / denom_odd_x3;
 end
 
 % Scale by sqrt(2) to match standard MATLAB LTE Toolbox power normalization
@@ -379,9 +383,76 @@ plot(equalized_symbols, 'b.');
 title('After Equalization');
 xlabel('Real'); ylabel('Imag');
 grid on;
-axis([-2 2 -2 2]);
+axis auto;
 axis square;
+hold on;
+qpsk_pts = [1+1i, 1-1i, -1+1i, -1-1i];
+plot(real(qpsk_pts), imag(qpsk_pts), 'k+', 'MarkerSize', 12, 'LineWidth', 2);
+hold off;
+title('After Equalization (+ = ideal QPSK)');
 drawnow;
+
+%% Step 4b: Extract Second PBCH from Next Radio Frame (if available)
+% Our 20ms capture contains 2 radio frames.  The second frame's subframe 0
+% is exactly 10ms (19200 samples) after the first.
+second_pbch_available = false;
+equalized_symbols_2  = [];
+llr_frame2           = [];
+subframe_0_start_2   = subframe_0_start + SF_LEN_SAMPLES * 10;
+needed_last_sample   = subframe_0_start_2 + CP_LEN_0 + 13*CP_LEN_N + 14*FFT_SIZE - 1;
+
+if subframe_0_start_2 >= 1 && needed_last_sample <= length(rx_signal)
+    % --- Extract 14 OFDM symbols ---
+    symbols_fft_sf2 = zeros(14, FFT_SIZE);
+    cur_sf2 = subframe_0_start_2;
+    for s = 1:14
+        cp_s = ternary(s == 1 || s == 8, CP_LEN_0, CP_LEN_N);
+        cur_sf2 = cur_sf2 + cp_s;
+        sym_t = rx_signal(cur_sf2 : cur_sf2 + FFT_SIZE - 1);
+        sym_f = fft(sym_t) / sqrt(FFT_SIZE);
+        symbols_fft_sf2(s, :) = sym_f;
+        cur_sf2 = cur_sf2 + FFT_SIZE;
+    end
+    subframe_grid_2 = [symbols_fft_sf2(:, FFT_SIZE-36+1:end), symbols_fft_sf2(:, 2:37)].';
+
+    % --- PBCH symbol extraction (same REs as first frame) ---
+    rx_syms_sf2 = subframe_grid_2(rx_indices_2d);
+    % Reuse channel estimate: coherence time >> 10ms for slow/static UE
+    h_pbch_sf2  = h_est(pbchIndices);
+
+    % --- SFBC-FSTD equalization (identical formula to Step 4) ---
+    eq_sf2 = zeros(1, 240);
+    for j = 0:59
+        ii0=4*j+1; ii1=4*j+2; ii2=4*j+3; ii3=4*j+4;
+        yy0=rx_syms_sf2(ii0); yy1=rx_syms_sf2(ii1);
+        hh00=h_pbch_sf2(ii0,1); hh20=h_pbch_sf2(ii0,3);
+        hh01=h_pbch_sf2(ii1,1); hh21=h_pbch_sf2(ii1,3);
+        den0=abs(hh00)^2+abs(hh21)^2+1e-9;
+        den1=abs(hh20)^2+abs(hh01)^2+1e-9;
+        eq_sf2(ii0)=(conj(hh00)*yy0+hh21*conj(yy1))/den0;
+        eq_sf2(ii1)=(-hh20*conj(yy0)+conj(hh01)*yy1)/den1;
+        yy2=rx_syms_sf2(ii2); yy3=rx_syms_sf2(ii3);
+        hh10=h_pbch_sf2(ii2,2); hh30=h_pbch_sf2(ii2,4);
+        hh11=h_pbch_sf2(ii3,2); hh31=h_pbch_sf2(ii3,4);
+        den2=abs(hh10)^2+abs(hh31)^2+1e-9;
+        den3=abs(hh30)^2+abs(hh11)^2+1e-9;
+        eq_sf2(ii2)=(conj(hh10)*yy2+hh31*conj(yy3))/den2;
+        eq_sf2(ii3)=(-hh30*conj(yy2)+conj(hh11)*yy3)/den3;
+    end
+    equalized_symbols_2 = eq_sf2 * sqrt(2);
+
+    % --- QPSK soft demodulation for second frame ---
+    llr_frame2 = zeros(1, 480);
+    for i = 1:240
+        llr_frame2(2*i-1) = real(equalized_symbols_2(i)) * sqrt(2);
+        llr_frame2(2*i)   = imag(equalized_symbols_2(i)) * sqrt(2);
+    end
+    second_pbch_available = true;
+    fprintf('[+] Second PBCH frame extracted from sample %d (frame_idx = 3 expected).\n', subframe_0_start_2);
+else
+    fprintf('[!] Second PBCH not fully in capture (need up to sample %d, have %d).\n', ...
+        needed_last_sample, length(rx_signal));
+end
 
 %% 7. Step 5: QPSK Soft Demodulation (LLR Generation)
 fprintf('\n--- Step 5: QPSK Soft Demodulation ---\n');
@@ -424,8 +495,19 @@ full_input(1:480) = descrambled_llr.';
 rm_output = lteRateRecoverConvolutional(full_input, 120).';
 fprintf('[+] Circular buffer rate-dematching complete. Reconstructed 120 coded bits.\n');
 
-%% 10. Step 8: Tail-Biting Viterbi Convolutional Decoding
+%% 10. Step 8: Tail-Biting Viterbi Decoding
 fprintf('\n--- Step 8: Tail-Biting Viterbi Decoding ---\n');
+
+% Run reference decoder early for debugging inside the loop
+h_pbch_3d = reshape(h_pbch, [240, 1, 4]);
+enb_ref = struct('NCellID', pci, 'NDLRB', 6, 'CellRefP', 4, 'CyclicPrefix', 'Normal');
+[ref_bits, ref_symbols, ref_nfmod4, ref_trblk, ref_cellrefp] = ltePBCHDecode(enb_ref, rx_syms, h_pbch_3d, 1e-9);
+if ref_cellrefp > 0
+    ref_recovered = lteRateRecoverConvolutional(ref_bits, 120).';
+else
+    ref_recovered = [];
+end
+
 % Use MATLAB Communications/LTE Toolbox convolutional decoder
 % Standard LTE convolutional coding parameters: R=1/3, K=7
 % Polynomials: [133, 171, 165] octal -> [91, 121, 117] decimal
@@ -440,6 +522,7 @@ decoded_payload_bits = [];
 sign_convention = 1;
 detected_ports = 0;
 llr_swapped = false;
+detected_frame_idx = 0;
 
 % Standard CRC-16 mask definitions
 port_masks = {
@@ -462,58 +545,105 @@ for swap_val = [false, true]
         end
     end
     
-    % Descramble
-    descrambled_llr_test = zeros(1, 480);
-    for i = 1:480
-        c_i = scram_seq(i);
-        descrambled_llr_test(i) = llr_test(i) * (1 - 2*c_i);
-    end
-    
-    % Rate Dematching
-    full_input = zeros(1920, 1);
-    full_input(1:480) = descrambled_llr_test.';
-    rm_output_test = lteRateRecoverConvolutional(full_input, 120).';
-    
-    % Try both signs
-    for sign_val = [-1, 1]
-        viterbi_input = sign_val * rm_output_test.';
-        decoded_bits = lteConvolutionalDecode(viterbi_input);
-        
-        % Check CRC for this combination
-        mib_payload_test = decoded_bits(1:24);
-        rx_crc = decoded_bits(25:40);
-        
-        % Compute local CRC-16
-        crc_reg = zeros(1, 16);
-        padded_bits = [mib_payload_test; zeros(16, 1)];
-        for i = 1:length(mib_payload_test)
-            feedback = bitxor(padded_bits(i), crc_reg(1));
-            crc_reg = [crc_reg(2:end), 0];
-            if feedback
-                crc_reg(5) = bitxor(crc_reg(5), 1); % x^12
-                crc_reg(12) = bitxor(crc_reg(12), 1); % x^5
-                crc_reg(16) = bitxor(crc_reg(16), 1); % 1
-            end
+    for frame_idx = 0:3
+        % Descramble
+        descrambled_llr_test = zeros(1, 480);
+        for i = 1:480
+            c_i = scram_seq(frame_idx * 480 + i);
+            descrambled_llr_test(i) = llr_test(i) * (1 - 2*c_i);
         end
-        computed_crc = crc_reg.';
         
-        % Check masks
-        for p_idx = 1:3
-            mask = port_masks{p_idx}.';
-            masked_crc = mod(computed_crc + mask, 2);
-            if all(masked_crc == rx_crc)
-                detected_ports = port_options(p_idx);
+        % Rate Dematching — combine first frame (frame_idx) and second frame (frame_idx+1 mod 4)
+        % Frame 2 starts at CB offset 0; Frame 3 starts at offset 96 => together all 192 CB
+        % positions receive exactly 5 accumulated contributions, eliminating marginal bit errors.
+        full_input = zeros(1920, 1);
+        full_input(frame_idx * 480 + 1 : (frame_idx + 1) * 480) = descrambled_llr_test.';
+
+        if second_pbch_available
+            frame_idx_2 = mod(frame_idx + 1, 4);
+            if swap_val
+                llr_2_use = zeros(1, 480);
+                for ii = 1:240
+                    llr_2_use(2*ii-1) = imag(equalized_symbols_2(ii)) * sqrt(2);
+                    llr_2_use(2*ii)   = real(equalized_symbols_2(ii)) * sqrt(2);
+                end
+            else
+                llr_2_use = llr_frame2;
+            end
+            desc_llr_2 = zeros(1, 480);
+            for ii = 1:480
+                c2_i = scram_seq(frame_idx_2 * 480 + ii);
+                desc_llr_2(ii) = llr_2_use(ii) * (1 - 2*c2_i);
+            end
+            full_input(frame_idx_2 * 480 + 1 : (frame_idx_2 + 1) * 480) = desc_llr_2.';
+        end
+
+        rm_output_test = lteRateRecoverConvolutional(full_input, 120).';
+        
+        % Try both signs
+        for sign_val = [-1, 1]
+            viterbi_input = sign_val * rm_output_test.' * 1e6;
+            decoded_bits = lteConvolutionalDecode(viterbi_input);
+            
+            % Check CRC for this combination
+            mib_payload_test = decoded_bits(1:24);
+            rx_crc = decoded_bits(25:40);
+            
+            % Compute local CRC-16
+            crc_reg = zeros(1, 16);
+            padded_bits = [mib_payload_test; zeros(16, 1)];
+            for i = 1:length(mib_payload_test)
+                feedback = bitxor(padded_bits(i), crc_reg(1));
+                crc_reg = [crc_reg(2:end), 0];
+                if feedback
+                    crc_reg(4)  = bitxor(crc_reg(4),  1); % x^12  (bit 12 of 16 → MATLAB idx 4)
+                    crc_reg(11) = bitxor(crc_reg(11), 1); % x^5   (bit 5  of 16 → MATLAB idx 11)
+                    crc_reg(16) = bitxor(crc_reg(16), 1); % x^0   (bit 0  of 16 → MATLAB idx 16)
+                end
+            end
+            computed_crc = crc_reg.';
+            
+            if ~swap_val && frame_idx == 2 && sign_val == -1
+                fprintf('  [DEBUG Loop] swap=false, frame=2, sign=-1:\n');
+                fprintf('    mib_payload_test (first 10): %s\n', num2str(mib_payload_test(1:10).'));
+                fprintf('    rx_crc:                      %s\n', num2str(rx_crc.'));
+                fprintf('    computed_crc:                %s\n', num2str(computed_crc.'));
+                for temp_p_idx = 1:3
+                    temp_mask = port_masks{temp_p_idx}.';
+                    temp_masked = mod(computed_crc + temp_mask, 2);
+                    fprintf('    Mask %d masked_crc:          %s\n', temp_p_idx, num2str(temp_masked.'));
+                end
+                if exist('ref_recovered', 'var')
+                    fprintf('    ref_recovered (first 20):    %s\n', num2str(ref_recovered(1:20)));
+                    fprintf('    rm_output_test (first 20):   %s\n', num2str(rm_output_test(1:20)));
+                    fprintf('    Mean abs diff:               %e\n', mean(abs(ref_recovered - rm_output_test)));
+                else
+                    fprintf('    ref_recovered is not available.\n');
+                end
+            end
+
+            % Check masks
+            for p_idx = 1:3
+                mask = port_masks{p_idx}.';
+                masked_crc = mod(computed_crc + mask, 2);
+                if all(masked_crc == rx_crc)
+                    detected_ports = port_options(p_idx);
+                    break;
+                end
+            end
+            
+            if detected_ports > 0
+                decoded_payload_bits = decoded_bits;
+                sign_convention = sign_val;
+                llr_swapped = swap_val;
+                llr = llr_test;
+                descrambled_llr = descrambled_llr_test;
+                rm_output = rm_output_test;
+                detected_frame_idx = frame_idx;
                 break;
             end
         end
-        
         if detected_ports > 0
-            decoded_payload_bits = decoded_bits;
-            sign_convention = sign_val;
-            llr_swapped = swap_val;
-            llr = llr_test;
-            descrambled_llr = descrambled_llr_test;
-            rm_output = rm_output_test;
             break;
         end
     end
@@ -556,6 +686,116 @@ try
         fprintf('[+] ltePBCHDecode succeeded!\n');
         fprintf('[+] ltePBCHDecode CRC: Passed!\n');
         fprintf('[+] ltePBCHDecode detected ports: %d\n', ref_cellrefp);
+        fprintf('  Length of ref_bits:  %d\n', length(ref_bits));
+        fprintf('  Length of ref_trblk: %d\n', length(ref_trblk));
+        
+        % Let's see if we can decode ref_bits using lteRateRecoverConvolutional and lteConvolutionalDecode
+        try
+            ref_recovered = lteRateRecoverConvolutional(ref_bits, 120).';
+            ref_decoded_neg = lteConvolutionalDecode(-ref_recovered.');
+            ref_decoded_pos = lteConvolutionalDecode(ref_recovered.');
+            fprintf('  Decoded ref_bits with -sign (first 24): %s\n', num2str(ref_decoded_neg(1:24).'));
+            fprintf('  Decoded ref_bits with +sign (first 24): %s\n', num2str(ref_decoded_pos(1:24).'));
+            
+            % Compute custom CRC on ref_decoded_pos
+            mib_ref = double(ref_decoded_pos(1:24));
+            crc_reg = zeros(1, 16);
+            padded_bits = [mib_ref; zeros(16, 1)];
+            for i = 1:length(mib_ref)
+                feedback = bitxor(padded_bits(i), crc_reg(1));
+                crc_reg = [crc_reg(2:end), 0];
+                if feedback
+                    crc_reg(5) = bitxor(crc_reg(5), 1); % x^12
+                    crc_reg(12) = bitxor(crc_reg(12), 1); % x^5
+                    crc_reg(16) = bitxor(crc_reg(16), 1); % 1
+                end
+            end
+            computed_crc = crc_reg.';
+            mask4 = [0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1].';
+            masked_crc = mod(computed_crc + mask4, 2);
+            
+            fprintf('  Actual rx_crc:                          %s\n', num2str(double(ref_decoded_pos(25:40)).'));
+            fprintf('  Our computed masked CRC (4 ports):      %s\n', num2str(masked_crc.'));
+            
+            unmasked_rx_crc = mod(double(ref_decoded_pos(25:40)) + mask4, 2);
+            
+            % CRC parameter search
+            fprintf('\n  --- Searching for CRC parameters matching Actual rx_crc ---\n');
+            for use_reverse_input = [false, true]
+                if use_reverse_input
+                    input_bits = flip(mib_ref);
+                else
+                    input_bits = mib_ref;
+                end
+                
+                for use_reverse_output = [false, true]
+                    for p_val = 0:65535
+                        p_bits = zeros(1, 16);
+                        for b = 1:16
+                            p_bits(b) = bitand(bitshift(p_val, -(16-b)), 1);
+                        end
+                        
+                        crc_reg = zeros(1, 16);
+                        for i = 1:24
+                            feedback = bitxor(input_bits(i), crc_reg(1));
+                            crc_reg = [crc_reg(2:end), 0];
+                            if feedback
+                                for b = 1:16
+                                    if p_bits(b)
+                                        crc_reg(b) = bitxor(crc_reg(b), 1);
+                                    end
+                                end
+                            end
+                        end
+                        
+                        computed = crc_reg;
+                        if use_reverse_output
+                            computed = flip(computed);
+                        end
+                        if all(computed.' == unmasked_rx_crc)
+                            fprintf('  [+] Left-Shift CRC MATCH found! Hex: %s, RevInput: %d, RevOutput: %d\n', ...
+                                dec2hex(p_val), use_reverse_input, use_reverse_output);
+                        end
+                    end
+                end
+            end
+        catch err
+            fprintf('  Failed to decode ref_bits: %s\n', err.message);
+        end
+        fprintf('  Actual Ref trblk:                       %s\n', num2str(ref_trblk.'));
+        
+        % Test custom LLR alignment against ref_bits
+        fprintf('\n  --- Testing custom LLR alignment against ref_bits ---\n');
+        fprintf('  ref_bits(1:10):       %s\n', num2str(ref_bits(1:10).'));
+        for swap_val = [false, true]
+            llr_test = zeros(1, 480);
+            for i = 1:240
+                if swap_val
+                    llr_test(2*i - 1) = imag(equalized_symbols(i)) * sqrt(2);
+                    llr_test(2*i)     = real(equalized_symbols(i)) * sqrt(2);
+                else
+                    llr_test(2*i - 1) = real(equalized_symbols(i)) * sqrt(2);
+                    llr_test(2*i)     = imag(equalized_symbols(i)) * sqrt(2);
+                end
+            end
+            fprintf('  swap_val=%s llr_test(1:10): %s\n', string(swap_val), num2str(llr_test(1:10)));
+            
+            for frame_idx = 0:3
+                for descram_sign = [-1, 1]
+                    descrambled_llr_test = zeros(1, 480);
+                    for i = 1:480
+                        c_i = scram_seq(frame_idx * 480 + i);
+                        descrambled_llr_test(i) = descram_sign * llr_test(i) * (1 - 2*c_i);
+                    end
+                    
+                    diff_llr = mean(sign(ref_bits) ~= sign(descrambled_llr_test.'));
+                    if diff_llr < 0.05
+                        fprintf('  [+] LLR Match Found! Swap: %s, FrameIdx: %d, Sign: %d, Sign Mismatch Rate: %.2f%%\n', ...
+                            string(swap_val), frame_idx, descram_sign, diff_llr * 100);
+                    end
+                end
+            end
+        end
     else
         fprintf('[-] ltePBCHDecode CRC: Failed!\n');
     end
@@ -563,14 +803,132 @@ catch ME
     fprintf('[-] ltePBCHDecode failed with error: %s\n', ME.message);
 end
 
-if ~isempty(ref_symbols) && length(ref_symbols) == length(equalized_symbols)
-    sym_diff = mean(abs(ref_symbols - equalized_symbols.'));
-    fprintf('  Mean difference in equalized symbols: %e\n', sym_diff);
-    fprintf('  Our equalized symbols (first 5):   %s\n', num2str(equalized_symbols(1:5)));
-    fprintf('  Ref equalized symbols (first 5):   %s\n', num2str(ref_symbols(1:5).'));
-else
-    fprintf('  Symbol length mismatch or no symbols: ref has %d, ours has %d\n', length(ref_symbols), length(equalized_symbols));
-end
+    fprintf('\n=== DIAGNOSTIC SEARCH FOR SFBC EQUALIZER FORMULA ===\n');
+    if ~isempty(ref_symbols) && length(ref_symbols) == length(equalized_symbols)
+        % Prepare inputs for all 60 even resource elements (Even pairs: Port 0 and 2)
+        y0_arr = rx_syms(1:4:end);
+        y1_arr = rx_syms(2:4:end);
+        h00_arr = h_pbch(1:4:end, 1);
+        h20_arr = h_pbch(1:4:end, 3);
+        h01_arr = h_pbch(2:4:end, 1);
+        h21_arr = h_pbch(2:4:end, 3);
+        
+        ref_x0 = ref_symbols(1:4:end);
+        ref_x1 = ref_symbols(2:4:end);
+        
+        ops = {@(x) x, @(x) conj(x), @(x) -x, @(x) -conj(x)};
+        op_names = {'x', 'conj(x)', '-x', '-conj(x)'};
+        
+        fprintf('--- Testing Decoupled combining equations (MRC) ---\n');
+        for i_h00 = 1:4
+            for i_h21 = 1:4
+                for i_y1 = 1:4
+                    for i_y0 = 1:4
+                        h00_op = ops{i_h00};
+                        h21_op = ops{i_h21};
+                        y0_op = ops{i_y0};
+                        y1_op = ops{i_y1};
+                        
+                        x0_cand = (h00_op(h00_arr) .* y0_op(y0_arr) + h21_op(h21_arr) .* y1_op(y1_arr)) ./ ...
+                                  (abs(h00_arr).^2 + abs(h21_arr).^2 + 1e-9);
+                        x0_cand = x0_cand * sqrt(2);
+                        
+                        err0 = mean(abs(x0_cand - ref_x0));
+                        if err0 < 1e-3
+                            fprintf('[+] MRC x0 MATCH: x0 = (%s(h00)*%s(y0) + %s(h21)*%s(y1)) / denom, Err: %e\n', ...
+                                op_names{i_h00}, op_names{i_y0}, op_names{i_h21}, op_names{i_y1}, err0);
+                        end
+                    end
+                end
+            end
+        end
+        
+        for i_h20 = 1:4
+            for i_h01 = 1:4
+                for i_y1 = 1:4
+                    for i_y0 = 1:4
+                        h20_op = ops{i_h20};
+                        h01_op = ops{i_h01};
+                        y0_op = ops{i_y0};
+                        y1_op = ops{i_y1};
+                        
+                        x1_cand = (h20_op(h20_arr) .* y0_op(y0_arr) + h01_op(h01_arr) .* y1_op(y1_arr)) ./ ...
+                                  (abs(h20_arr).^2 + abs(h01_arr).^2 + 1e-9);
+                        x1_cand = x1_cand * sqrt(2);
+                        
+                        err1 = mean(abs(x1_cand - ref_x1));
+                        if err1 < 1e-3
+                            fprintf('[+] MRC x1 MATCH: x1 = (%s(h20)*%s(y0) + %s(h01)*%s(y1)) / denom, Err: %e\n', ...
+                                op_names{i_h20}, op_names{i_y0}, op_names{i_h01}, op_names{i_y1}, err1);
+                        end
+                    end
+                end
+            end
+        end
+        
+        fprintf('--- Testing Joint Matrix inversion equations ---\n');
+        h_choices = {h01_arr, h21_arr};
+        h_choice_names = {'h01', 'h21'};
+        
+        for i_hc = 1:2
+            for i_hd = 1:2
+                if i_hc == i_hd; continue; end
+                h_c_arr = h_choices{i_hc};
+                h_d_arr = h_choices{i_hd};
+                
+                for i_op_a = 1:4
+                    for i_op_b = 1:4
+                        for i_op_c = 1:4
+                            for i_op_d = 1:4
+                                for i_op_y0 = 1:4
+                                    for i_op_y1 = 1:4
+                                        op_a = ops{i_op_a};
+                                        op_b = ops{i_op_b};
+                                        op_c = ops{i_op_c};
+                                        op_d = ops{i_op_d};
+                                        op_y0 = ops{i_op_y0};
+                                        op_y1 = ops{i_op_y1};
+                                        
+                                        x0_cand = zeros(60, 1);
+                                        x1_cand = zeros(60, 1);
+                                        for k = 1:60
+                                            H = [op_a(h00_arr(k)), op_b(h20_arr(k)); op_c(h_c_arr(k)), op_d(h_d_arr(k))];
+                                            rhs = [op_y0(y0_arr(k)); op_y1(y1_arr(k))];
+                                            x = H \ rhs;
+                                            x0_cand(k) = x(1) * sqrt(2);
+                                            x1_cand(k) = x(2) * sqrt(2);
+                                        end
+                                        
+                                        err0 = mean(abs(x0_cand - ref_x0));
+                                        err1 = mean(abs(x1_cand - ref_x1));
+                                        
+                                        if err0 < 1e-4 && err1 < 1e-4
+                                            fprintf('[+] Joint H MATCH: H = [%s(h00), %s(h20); %s(%s), %s(%s)], rhs = [%s(y0); %s(y1)], Err0: %e, Err1: %e\n', ...
+                                                op_names{i_op_a}, op_names{i_op_b}, op_names{i_op_c}, h_choice_names{i_hc}, ...
+                                                op_names{i_op_d}, h_choice_names{i_hd}, op_names{i_op_y0}, op_names{i_op_y1}, err0, err1);
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    else
+        fprintf('  Reference symbols not available for diagnostic search.\n');
+    end
+    fprintf('=== END OF DIAGNOSTIC SEARCH ===\n\n');
+
+    if ~isempty(ref_symbols) && length(ref_symbols) == length(equalized_symbols)
+        sym_diff = mean(abs(ref_symbols - equalized_symbols.'));
+        fprintf('  Mean difference in equalized symbols: %e\n', sym_diff);
+        fprintf('  Our equalized symbols (first 5):   %s\n', num2str(equalized_symbols(1:5)));
+        fprintf('  Ref equalized symbols (first 5):   %s\n', num2str(ref_symbols(1:5).'));
+    else
+        fprintf('  Symbol length mismatch or no symbols: ref has %d, ours has %d\n', length(ref_symbols), length(equalized_symbols));
+    end
+
 
 if detected_ports > 0
     fprintf('[+] Custom CRC CHECK PASSED!\n');
@@ -580,6 +938,7 @@ else
         fprintf('[+] Custom decoder failed, falling back to ltePBCHDecode output.\n');
         mib_payload = ref_trblk;
         detected_ports = ref_cellrefp;
+        detected_frame_idx = ref_nfmod4;
     else
         warning('CRC check failed under all antenna port masks! Signal SNR may be too low or coding mismatch.');
         detected_ports = 4; % Guess 4 ports based on simulation configuration
@@ -625,29 +984,8 @@ fprintf('  Antenna Ports              : %d\n', detected_ports);
 fprintf('  Downlink Bandwidth         : %d PRBs (BW Value index: %d)\n', bw_rbs, bw_val);
 fprintf('  PHICH Duration             : %s\n', phich_dur);
 fprintf('  PHICH Resource             : %s (PHICH Resource index: %d)\n', phich_res, phich_res_val);
-fprintf('  System Frame Number (SFN)  : %d (SFN MSB: %d)\n', SFN_reconstruct(sfn_msb, is_subframe_0), sfn_msb);
+fprintf('  System Frame Number (SFN)  : %d (SFN MSB: %d)\n', sfn_msb * 4 + detected_frame_idx, sfn_msb);
 fprintf('====================================================\n\n');
-
-
-
-% Set up full_input (pad with zeros after descrambled LLRs)
-full_input = zeros(1920, 1);
-% We use the raw LLRs from your earlier printout
-llr_test = [1 -1 1 1 -1 1 -1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1]; % first 20 raw LLRs
-% Descramble them using PCI=0 (since PCI=0, scram_seq(1:10) is 0 0 0 0 0 0 1 0 0 0)
-scram_seq = lte_prbs_gen(0, 1920);
-descrambled_llr = zeros(1, 480);
-% Let's just put some dummy non-zero values for the rest of the 480 bits to see the pattern
-descrambled_llr(1:20) = llr_test(1:20) .* (1 - 2 * scram_seq(1:20));
-full_input(1:480) = descrambled_llr;
-
-rm_output_ref = lteRateRecoverConvolutional(full_input, 120).';
-rm_output_custom = srsran_rm_conv_rx(full_input, 1920, 120);
-
-disp('Ref first 20:');
-disp(rm_output_ref(1:20));
-disp('Custom first 20:');
-disp(rm_output_custom(1:20));
 
 
 % Helper to generate CRS pilots

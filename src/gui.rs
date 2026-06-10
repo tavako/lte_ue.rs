@@ -304,6 +304,13 @@ impl eframe::App for ScannerApp {
 
                     ui.add_space(20.0);
                     ui.separator();
+                } else if !self.plot_constellation.is_empty() {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "⚠ MIB Decoding failed (CRC mismatch). Check signal quality/SNR.");
+                    ui.add_space(20.0);
+                    ui.separator();
+                }
+
+                if !self.plot_constellation.is_empty() {
                     ui.heading("PBCH Constellation (Raw Subcarriers)");
 
                     Plot::new("constellation_plot")

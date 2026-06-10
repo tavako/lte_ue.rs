@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 use uhd::{StreamArgs, StreamCommand, StreamCommandType, StreamTime, TuneRequest, Usrp};
 
-use crate::config::{self, ScanMode, ScannerConfig, AppMessage};
+use crate::config::{self, AppMessage, ScanMode, ScannerConfig};
 use crate::dsp;
 use crate::lte;
 
@@ -135,27 +135,42 @@ pub fn run_sdr_thread(
             }
 
             if pss_peak_index_sf0 + 1000 <= rx_buffer.len() {
-                if let Some(const_pts) =
-                    lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index_sf0, pci)
-                {
-                    let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+                let (decoded_mib, pbch_const) = if let Some((mib, const_pts)) =
+                    lte::decode_mib_with_constellation(
+                        &rx_buffer,
+                        pss_peak_index_sf0,
+                        pci,
+                        is_subframe_0,
+                    ) {
+                    (Some(mib), Some(const_pts))
+                } else {
+                    (
+                        None,
+                        lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index_sf0, pci),
+                    )
+                };
 
-                    if let Some(mib) = lte::decode_mib(&rx_buffer, pss_peak_index_sf0, pci, is_subframe_0) {
-                        let _ = tx.send(AppMessage::MibDecoded {
-                            freq_mhz: 0.0,
-                            pci,
-                            bandwidth: mib.bandwidth.clone(),
-                            sfn: mib.sfn,
-                            antennas: mib.antennas,
-                            phich: mib.phich.clone(),
-                        });
-                        let _ = tx.send(AppMessage::Log(format!(
-                            "[+] Decoded MIB: BW={}, SFN={}, Ports={}",
-                            mib.bandwidth, mib.sfn, mib.antennas
-                        )));
-                    } else {
-                        let _ = tx.send(AppMessage::Log("[-] MIB Decoding failed (CRC mismatch)".to_string()));
-                    }
+                if let Some(const_pts) = pbch_const {
+                    let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+                }
+
+                if let Some(mib) = decoded_mib {
+                    let _ = tx.send(AppMessage::MibDecoded {
+                        freq_mhz: 0.0,
+                        pci,
+                        bandwidth: mib.bandwidth.clone(),
+                        sfn: mib.sfn,
+                        antennas: mib.antennas,
+                        phich: mib.phich.clone(),
+                    });
+                    let _ = tx.send(AppMessage::Log(format!(
+                        "[+] Decoded MIB: BW={}, SFN={}, Ports={}",
+                        mib.bandwidth, mib.sfn, mib.antennas
+                    )));
+                } else {
+                    let _ = tx.send(AppMessage::Log(
+                        "[-] MIB Decoding failed (CRC mismatch)".to_string(),
+                    ));
                 }
             } else {
                 let _ = tx.send(AppMessage::Log(
@@ -241,24 +256,6 @@ pub fn run_sdr_thread(
         thread::sleep(Duration::from_millis(50));
 
         let mut rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
-        rx_stream
-            .send_command(&StreamCommand {
-                command_type: StreamCommandType::CountAndDone(num_samples as u64),
-                time: StreamTime::Now,
-            })
-            .unwrap();
-
-        let mut r = 0;
-        while r < num_samples {
-            let c = std::cmp::min(2000, num_samples - r);
-            if rx_stream.receive_simple(&mut rx_buffer[r..r + c]).is_err() {
-                break;
-            }
-            r += c;
-        }
-
-        // --- SOFTWARE COMPENSATE: Rotate samples to bring LTE signal back to 0 Hz baseband ---
-        dsp::compensate_lo_offset(&mut rx_buffer, config::LO_OFFSET, config::SAMPLE_RATE);
 
         let mut cell_found = false;
         let mut highest_magnitude = 0.0;
@@ -267,71 +264,145 @@ pub fn run_sdr_thread(
         let mut final_n_id_1 = 0;
         let mut pci = 0;
 
-        for (i, pss_ref) in pss_refs.iter().enumerate() {
-            let mut raw_max = 0.0;
-            for j in 0..(rx_buffer.len() - pss_ref.len()) {
-                let mut corr = Complex32::new(0.0, 0.0);
-                for k in 0..pss_ref.len() {
-                    corr += rx_buffer[j + k] * pss_ref[k].conj();
-                }
-                if corr.norm() > raw_max {
-                    raw_max = corr.norm();
-                }
-            }
-            if raw_max > highest_magnitude {
-                highest_magnitude = raw_max;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
 
-            if let Some((peak_idx, magnitude)) =
-                dsp::find_pss_peak(&rx_buffer, pss_ref, 6.0, cfg.time_cfar)
-            {
-                if magnitude >= highest_magnitude && magnitude > cfg.squelch {
-                    best_root_idx = i;
-                    pss_peak_index = peak_idx;
-                    cell_found = true;
+            rx_stream
+                .send_command(&StreamCommand {
+                    command_type: StreamCommandType::CountAndDone(num_samples as u64),
+                    time: StreamTime::Now,
+                })
+                .unwrap();
+
+            let mut r = 0;
+            while r < num_samples {
+                let c = std::cmp::min(2000, num_samples - r);
+                match rx_stream.receive_simple(&mut rx_buffer[r..r + c]) {
+                    Ok(metadata) => {
+                        let received = metadata.samples();
+                        if received == 0 {
+                            thread::sleep(Duration::from_micros(10));
+                            continue;
+                        }
+                        r += received;
+                    }
+                    Err(_) => {
+                        break;
+                    }
                 }
             }
-        }
 
-        if cell_found {
-            let (n_id_1, _, is_subframe_0) =
-                lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
-            final_n_id_1 = n_id_1;
-            pci = 3 * n_id_1 + (best_root_idx as u16);
+            // --- SOFTWARE COMPENSATE: Rotate samples to bring LTE signal back to 0 Hz baseband ---
+            dsp::compensate_lo_offset(&mut rx_buffer, config::LO_OFFSET, config::SAMPLE_RATE);
 
             if !is_sweep {
-                let mut pss_peak_index_sf0 = pss_peak_index;
-                if !is_subframe_0 {
-                    if pss_peak_index >= 9600 {
-                        pss_peak_index_sf0 = pss_peak_index - 9600;
-                        let _ = tx.send(AppMessage::Log(
-                            "[+] SSS at Subframe 5. Shifted back by 5 ms to Subframe 0.".to_string(),
-                        ));
-                    } else {
-                        pss_peak_index_sf0 = pss_peak_index + 9600;
-                        let _ = tx.send(AppMessage::Log(
-                            "[+] SSS at Subframe 5. Shifted forward by 5 ms to Subframe 0.".to_string(),
-                        ));
-                    }
+                // Save the raw captured samples (after LO offset compensation) to recent_samples.bin
+                let mut file_bytes = Vec::with_capacity(rx_buffer.len() * 8);
+                for sample in &rx_buffer {
+                    file_bytes.extend_from_slice(&sample.re.to_le_bytes());
+                    file_bytes.extend_from_slice(&sample.im.to_le_bytes());
+                }
+                if let Err(e) = std::fs::write("recent_samples.bin", file_bytes) {
+                    let _ = tx.send(AppMessage::Log(format!("[-] Failed to write recent_samples.bin: {}", e)));
                 } else {
-                    let _ = tx.send(AppMessage::Log(
-                        "[+] SSS at Subframe 0. Timing aligned.".to_string(),
-                    ));
+                    let _ = tx.send(AppMessage::Log("[+] Saved captured samples to recent_samples.bin".to_string()));
+                }
+            }
+
+            cell_found = false;
+            highest_magnitude = 0.0;
+            best_root_idx = 0;
+            pss_peak_index = 0;
+            final_n_id_1 = 0;
+            pci = 0;
+
+            for (i, pss_ref) in pss_refs.iter().enumerate() {
+                let mut raw_max = 0.0;
+                for j in 0..(rx_buffer.len() - pss_ref.len()) {
+                    let mut corr = Complex32::new(0.0, 0.0);
+                    for k in 0..pss_ref.len() {
+                        corr += rx_buffer[j + k] * pss_ref[k].conj();
+                    }
+                    if corr.norm() > raw_max {
+                        raw_max = corr.norm();
+                    }
+                }
+                if raw_max > highest_magnitude {
+                    highest_magnitude = raw_max;
                 }
 
-                if pss_peak_index_sf0 + 1000 <= rx_buffer.len() {
-                    let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index_sf0);
-                    let _ = tx.send(AppMessage::Log(format!(
-                        "[+] Applied CFO Correction. Phase drift: {:.4} rad/sample",
-                        drift
-                    )));
+                if let Some((peak_idx, magnitude)) =
+                    dsp::find_pss_peak(&rx_buffer, pss_ref, 6.0, cfg.time_cfar)
+                {
+                    if magnitude >= highest_magnitude && magnitude > cfg.squelch {
+                        best_root_idx = i;
+                        pss_peak_index = peak_idx;
+                        cell_found = true;
+                    }
+                }
+            }
 
-                    if let Some(const_pts) =
-                        lte::extract_pbch_constellation_4port(&rx_buffer, pss_peak_index_sf0, pci)
-                    {
-                        let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+            if cell_found {
+                let (n_id_1, _, is_subframe_0) =
+                    lte::extract_sss(&rx_buffer, pss_peak_index, best_root_idx, &sss_refs);
+                final_n_id_1 = n_id_1;
+                pci = 3 * n_id_1 + (best_root_idx as u16);
 
-                        if let Some(mib) = lte::decode_mib(&rx_buffer, pss_peak_index_sf0, pci, is_subframe_0) {
+                if !is_sweep {
+                    let mut pss_peak_index_sf0 = pss_peak_index;
+                    if !is_subframe_0 {
+                        if pss_peak_index >= 9600 {
+                            pss_peak_index_sf0 = pss_peak_index - 9600;
+                            let _ = tx.send(AppMessage::Log(
+                                "[+] SSS at Subframe 5. Shifted back by 5 ms to Subframe 0."
+                                    .to_string(),
+                            ));
+                        } else {
+                            pss_peak_index_sf0 = pss_peak_index + 9600;
+                            let _ = tx.send(AppMessage::Log(
+                                "[+] SSS at Subframe 5. Shifted forward by 5 ms to Subframe 0."
+                                    .to_string(),
+                            ));
+                        }
+                    } else {
+                        let _ = tx.send(AppMessage::Log(
+                            "[+] SSS at Subframe 0. Timing aligned.".to_string(),
+                        ));
+                    }
+
+                    if pss_peak_index_sf0 + 1000 <= rx_buffer.len() {
+                        let drift = dsp::correct_cfo(&mut rx_buffer, pss_peak_index_sf0);
+                        let _ = tx.send(AppMessage::Log(format!(
+                            "[+] Applied CFO Correction. Phase drift: {:.4} rad/sample",
+                            drift
+                        )));
+
+                        let (decoded_mib, pbch_const) = if let Some((mib, const_pts)) =
+                            lte::decode_mib_with_constellation(
+                                &rx_buffer,
+                                pss_peak_index_sf0,
+                                pci,
+                                is_subframe_0,
+                            ) {
+                            (Some(mib), Some(const_pts))
+                        } else {
+                            (
+                                None,
+                                lte::extract_pbch_constellation_4port(
+                                    &rx_buffer,
+                                    pss_peak_index_sf0,
+                                    pci,
+                                ),
+                            )
+                        };
+
+                        if let Some(const_pts) = pbch_const {
+                            let _ = tx.send(AppMessage::PbchConstellation(const_pts));
+                        }
+
+                        if let Some(mib) = decoded_mib {
                             let _ = tx.send(AppMessage::MibDecoded {
                                 freq_mhz: freq / 1e6,
                                 pci,
@@ -345,16 +416,25 @@ pub fn run_sdr_thread(
                                 mib.bandwidth, mib.sfn, mib.antennas
                             )));
                         } else {
-                            let _ = tx.send(AppMessage::Log("[-] MIB Decoding failed (CRC mismatch)".to_string()));
+                            let _ = tx.send(AppMessage::Log(
+                                "[-] MIB Decoding failed (CRC mismatch)".to_string(),
+                            ));
                         }
+                    } else {
+                        let _ = tx.send(AppMessage::Log(
+                            "[-] Not enough samples in buffer after subframe 0 PSS peak".to_string(),
+                        ));
                     }
-                } else {
-                    let _ = tx.send(AppMessage::Log(
-                        "[-] Not enough samples in buffer after subframe 0 PSS peak".to_string(),
-                    ));
                 }
+            } else if !is_sweep {
+                let _ = tx.send(AppMessage::Log("[-] No cell found in this window".to_string()));
+            }
+
+            if is_sweep {
                 break;
             }
+
+            thread::sleep(Duration::from_millis(100));
         }
 
         if is_sweep {
