@@ -1,0 +1,5 @@
+subframe_5_start = 21841
+pcfich_rx_syms size = 16   1, sum(abs) = 295407.469572
+pcfich_h size = 16   4, sum(abs) = 762234.042555
+decoded_cfi = 3
+SIB1 Decode FAILED: CRC mismatch

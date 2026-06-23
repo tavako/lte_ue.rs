@@ -985,7 +985,253 @@ fprintf('  Downlink Bandwidth         : %d PRBs (BW Value index: %d)\n', bw_rbs,
 fprintf('  PHICH Duration             : %s\n', phich_dur);
 fprintf('  PHICH Resource             : %s (PHICH Resource index: %d)\n', phich_res, phich_res_val);
 fprintf('  System Frame Number (SFN)  : %d (SFN MSB: %d)\n', sfn_msb * 4 + detected_frame_idx, sfn_msb);
-fprintf('====================================================\n\n');
+fprintf('====================================================\n');
+
+%% 13. Decoding PCFICH, PDCCH, and SIB1 (PDSCH) on Subframe 5
+fprintf('\n==================================================\n');
+fprintf('=== PCFICH, PDCCH, and SIB1 Decoding (Subframe 5) ===\n');
+fprintf('==================================================\n');
+
+subframe_5_start = subframe_0_start + SF_LEN_SAMPLES * 5;
+
+% Verify we have enough samples to process Subframe 5 (1920 samples)
+if subframe_5_start + SF_LEN_SAMPLES - 1 <= length(rx_signal)
+    % Extract the 14 symbols of Subframe 5
+    symbols_fft_sf5 = zeros(14, FFT_SIZE);
+    current_idx = subframe_5_start;
+    for s = 1:14
+        cp_len = ternary(s == 1 || s == 8, CP_LEN_0, CP_LEN_N);
+        current_idx = current_idx + cp_len;
+        
+        sym_time = rx_signal(current_idx : current_idx + FFT_SIZE - 1);
+        sym_freq = fft(sym_time) / sqrt(FFT_SIZE);
+        
+        symbols_fft_sf5(s, :) = sym_freq;
+        current_idx = current_idx + FFT_SIZE;
+    end
+    
+    subframe_grid_5 = [symbols_fft_sf5(:, FFT_SIZE - 36 + 1 : end), symbols_fft_sf5(:, 2 : 37)].'; % Size: [72, 14]
+    
+    % CRS Channel Estimation for Subframe 5
+    h_est_sf5 = zeros(72, 14, 4);
+    for port = 0:3
+        h_pilots = zeros(72, 14);
+        pilot_mask = false(72, 14);
+        
+        % CRS is in slot 10 and slot 11
+        for ns_offset = 0:1
+            ns_slot = 10 + ns_offset;
+            for l = 0:6
+                has_crs = false;
+                v = 0;
+                if port == 0 && l == 0
+                    has_crs = true; v = 0;
+                elseif port == 0 && l == 4
+                    has_crs = true; v = 3;
+                elseif port == 1 && l == 0
+                    has_crs = true; v = 3;
+                elseif port == 1 && l == 4
+                    has_crs = true; v = 0;
+                elseif port == 2 && l == 1 && ns_offset == 0
+                    has_crs = true; v = 0;
+                elseif port == 2 && l == 1 && ns_offset == 1
+                    has_crs = true; v = 3;
+                elseif port == 3 && l == 1 && ns_offset == 0
+                    has_crs = true; v = 3;
+                elseif port == 3 && l == 1 && ns_offset == 1
+                    has_crs = true; v = 0;
+                end
+                
+                if has_crs
+                    crs_seq = get_crs(pci, ns_slot, l);
+                    sym_idx = ns_offset * 7 + l + 1;
+                    for m_prime = 0:11
+                        k_rel = 6 * m_prime + mod(v + v_shift, 6) + 1;
+                        y = subframe_grid_5(k_rel, sym_idx);
+                        x_pilot = crs_seq(m_prime + 1);
+                        h_pilots(k_rel, sym_idx) = y * conj(x_pilot);
+                        pilot_mask(k_rel, sym_idx) = true;
+                    end
+                end
+            end
+        end
+        
+        % Interpolate channel estimates across all 72 subcarriers and 14 symbols
+        for s = 1:14
+            active_k = find(pilot_mask(:, s));
+            if ~isempty(active_k)
+                h_pilots(:, s) = interp1(active_k, h_pilots(active_k, s), 1:72, 'linear', 'extrap');
+            end
+        end
+        
+        % 2D Interpolation across symbols
+        active_s = find(any(pilot_mask, 1));
+        for k = 1:72
+            h_est_sf5(k, :, port + 1) = interp1(active_s, h_pilots(k, active_s), 1:14, 'linear', 'extrap');
+        end
+    end
+    fprintf('[+] CRS-based Channel Estimation complete for Subframe 5 (all 4 ports).\n');
+    
+    % Setup enb configuration for Subframe 5
+    enb_sf5 = struct('NCellID', pci, 'NDLRB', 6, 'CellRefP', 4, 'CyclicPrefix', 'Normal', 'NSubframe', 5, 'NFrame', 0, 'Ng', 'Sixth', 'PHICHDuration', 'Normal', 'DuplexMode', 'FDD');
+    
+    % A. PCFICH Decoding
+    pcfichIndices = ltePCFICHIndices(enb_sf5);
+    [r_pcfich, c_pcfich, p_pcfich] = ind2sub([72, 14, 4], pcfichIndices(:, 1));
+    rx_pcfich_indices_2d = sub2ind([72, 14], r_pcfich, c_pcfich);
+    pcfich_rx_syms = subframe_grid_5(rx_pcfich_indices_2d);
+    pcfich_h = h_est_sf5(pcfichIndices);
+    
+    fprintf('DEBUG: pcfich_rx_syms size = %s, sum(abs) = %f\n', num2str(size(pcfich_rx_syms)), sum(abs(pcfich_rx_syms)));
+    fprintf('DEBUG: pcfich_h size = %s, sum(abs) = %f\n', num2str(size(pcfich_h)), sum(abs(pcfich_h(:))));
+    % Write debug output to file
+    fd_debug = fopen('debug_output.txt', 'w');
+    fprintf(fd_debug, 'subframe_5_start = %d\n', subframe_5_start);
+    fprintf(fd_debug, 'pcfich_rx_syms size = %s, sum(abs) = %f\n', num2str(size(pcfich_rx_syms)), sum(abs(pcfich_rx_syms)));
+    fprintf(fd_debug, 'pcfich_h size = %s, sum(abs) = %f\n', num2str(size(pcfich_h)), sum(abs(pcfich_h(:))));
+    
+    try
+        [cfi_bits, ~] = ltePCFICHDecode(enb_sf5, pcfich_rx_syms, reshape(pcfich_h, [], 1, 4), 1e-9);
+        decoded_cfi = lteCFIDecode(cfi_bits);
+        fprintf(fd_debug, 'decoded_cfi = %d\n', decoded_cfi);
+        fprintf('[+] PCFICH Decoded successfully: CFI = %d\n', decoded_cfi);
+    catch ME
+        fprintf(fd_debug, 'PCFICH Decode ERROR: %s\n', ME.message);
+        decoded_cfi = 3; % fallback to 3 to allow debugging other parts
+    end
+    fclose(fd_debug);
+    
+    % Assign the decoded CFI back to the enb structure so PDCCH/PDSCH functions can use it
+    enb_sf5.CFI = decoded_cfi;
+    
+    % B. PDCCH Decoding
+    try
+        pdcchIndices = ltePDCCHIndices(enb_sf5);
+        [r_pdcch, c_pdcch, p_pdcch] = ind2sub([72, 14, 4], pdcchIndices(:, 1));
+        rx_pdcch_indices_2d = sub2ind([72, 14], r_pdcch, c_pdcch);
+        pdcch_rx_syms = subframe_grid_5(rx_pdcch_indices_2d);
+        pdcch_h = h_est_sf5(pdcchIndices);
+        
+        [pdcch_bits, pdcch_symbols] = ltePDCCHDecode(enb_sf5, pdcch_rx_syms, reshape(pdcch_h, [], 1, 4), 1e-9);
+        
+        % Search for DCI mapped to SI-RNTI
+        searchConfig = struct('SearchSpace', 'Common', 'RNTI', 65535, 'DCIFormat', 'Format1A');
+        [dci_decoded, dci_info] = ltePDCCHSearch(enb_sf5, searchConfig, pdcch_bits);
+        
+        if ~isempty(dci_decoded)
+            fprintf('[+] PDCCH Search: Found SIB1 DCI Format 1A!\n');
+            sib1_prbs = lteDCIResourceAllocation(enb_sf5, dci_decoded{1});
+            fprintf('  PRB Allocation: PRB %d to %d\n', sib1_prbs(1), sib1_prbs(end));
+            fprintf('  MCS (ModCoding): %d\n', dci_decoded{1}.ModCoding);
+            fprintf('  RV:             %d\n', dci_decoded{1}.RV);
+            
+            sib1_mcs = dci_decoded{1}.ModCoding;
+            sib1_rv = dci_decoded{1}.RV;
+        else
+            fprintf('[-] PDCCH Search: DCI for SI-RNTI not found. Falling back to default SIB1 allocation.\n');
+            sib1_prbs = (0:5).';
+            sib1_mcs = 5;
+            sib1_rv = 0;
+        end
+        
+        % C. PDSCH (SIB1) Decoding
+        pdsch = struct;
+        pdsch.TxScheme = 'TxDiversity';
+        pdsch.Modulation = 'QPSK';
+        pdsch.NLayers = enb_sf5.CellRefP;
+        pdsch.PRBSet = sib1_prbs;
+        pdsch.RNTI = 65535; % SI-RNTI
+        pdsch.RV = sib1_rv;
+        
+        pdschIndices = ltePDSCHIndices(enb_sf5, pdsch, pdsch.PRBSet);
+        [r_pdsch, c_pdsch, p_pdsch] = ind2sub([72, 14, 4], pdschIndices(:, 1));
+        rx_pdsch_indices_2d = sub2ind([72, 14], r_pdsch, c_pdsch);
+        pdsch_rx_syms = subframe_grid_5(rx_pdsch_indices_2d);
+        pdsch_h = h_est_sf5(pdschIndices);
+        
+        [dlsch_coded_bits, pdsch_symbols] = ltePDSCHDecode(enb_sf5, pdsch, pdsch_rx_syms, reshape(pdsch_h, [], 1, 4), 1e-9);
+        
+        % Turbo decoding and CRC verification
+        trblklen = 72;
+        [sib1_rx_bits, sib1_crc] = lteDLSCHDecode(enb_sf5, pdsch, trblklen, dlsch_coded_bits);
+        if iscell(sib1_rx_bits)
+            sib1_rx_bits = sib1_rx_bits{1};
+        end
+        if iscell(sib1_crc)
+            sib1_crc = sib1_crc{1};
+        end
+        sib1_rx_bits = double(sib1_rx_bits);
+        sib1_crc = double(sib1_crc);
+        
+        if sib1_crc == 0
+            fprintf('[+] SIB1 DL-SCH Decoding Succeeded! CRC Passed!\n');
+            fprintf('  Raw Bits: %s\n', num2str(sib1_rx_bits.'));
+            
+            % Unpack custom SIB1 fields:
+            % PLMN MCC (12 bits)
+            mcc_val = 0;
+            for d = 0:2
+                digit_bits = sib1_rx_bits(4*d + 1 : 4*d + 4).';
+                digit_val = digit_bits(1)*8 + digit_bits(2)*4 + digit_bits(3)*2 + digit_bits(4)*1;
+                mcc_val = mcc_val * 10 + digit_val;
+            end
+            
+            % PLMN MNC (8 bits)
+            mnc_val = 0;
+            for d = 0:1
+                digit_bits = sib1_rx_bits(12 + 4*d + 1 : 12 + 4*d + 4).';
+                digit_val = digit_bits(1)*8 + digit_bits(2)*4 + digit_bits(3)*2 + digit_bits(4)*1;
+                mnc_val = mnc_val * 10 + digit_val;
+            end
+            
+            % TAC (16 bits)
+            tac_bits = sib1_rx_bits(21:36).';
+            tac_val = 0;
+            for b = 1:16
+                tac_val = tac_val * 2 + tac_bits(b);
+            end
+            
+            % Cell ID (28 bits)
+            cell_bits = sib1_rx_bits(37:64).';
+            cell_val = 0;
+            for b = 1:28
+                cell_val = cell_val * 2 + cell_bits(b);
+            end
+            
+            % Active Band (8 bits)
+            band_bits = sib1_rx_bits(65:72).';
+            band_val = 0;
+            for b = 1:8
+                band_val = band_val * 2 + band_bits(b);
+            end
+            
+            fprintf('\n================ SIB1 DECODED VALUES ================\n');
+            fprintf('  PLMN MCC (Mobile Country Code)   : %d\n', mcc_val);
+            fprintf('  PLMN MNC (Mobile Network Code)   : %d\n', mnc_val);
+            fprintf('  Tracking Area Code (TAC)         : %d (0x%s)\n', tac_val, dec2hex(tac_val));
+            fprintf('  Cell Identity (Cell ID)          : %d (0x%s)\n', cell_val, dec2hex(cell_val));
+            fprintf('  Active LTE Band                  : Band %d\n', band_val);
+            fprintf('=====================================================\n\n');
+            
+            fd_debug = fopen('debug_output.txt', 'a');
+            fprintf(fd_debug, 'SIB1 Decode SUCCESS: MCC=%d, MNC=%d, TAC=%d, CellID=%d, Band=%d\n', mcc_val, mnc_val, tac_val, cell_val, band_val);
+            fclose(fd_debug);
+        else
+            fprintf('[-] SIB1 DL-SCH Decoding Failed. CRC Mismatch.\n');
+            fd_debug = fopen('debug_output.txt', 'a');
+            fprintf(fd_debug, 'SIB1 Decode FAILED: CRC mismatch\n');
+            fclose(fd_debug);
+        end
+    catch ME
+        fprintf('[-] Subframe 5 Processing ERROR: %s\n', ME.message);
+        fd_debug = fopen('debug_output.txt', 'a');
+        fprintf(fd_debug, 'Subframe 5 Processing ERROR: %s\n', ME.message);
+        fclose(fd_debug);
+    end
+else
+    fprintf('[-] Not enough samples in buffer to decode Subframe 5.\n');
+end
+
 
 
 % Helper to generate CRS pilots
