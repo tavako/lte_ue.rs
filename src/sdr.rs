@@ -260,7 +260,6 @@ pub fn run_sdr_thread(
         let mut cell_found = false;
         let mut highest_magnitude = 0.0;
         let mut best_root_idx = 0;
-        let mut pss_peak_index = 0;
         let mut final_n_id_1 = 0;
         let mut pci = 0;
 
@@ -314,7 +313,7 @@ pub fn run_sdr_thread(
             cell_found = false;
             highest_magnitude = 0.0;
             best_root_idx = 0;
-            pss_peak_index = 0;
+            let mut pss_peak_index = 0;
             final_n_id_1 = 0;
             pci = 0;
 
@@ -379,6 +378,18 @@ pub fn run_sdr_thread(
                             drift
                         )));
 
+                        if !is_sweep {
+                            // Overwrite recent_samples.bin with the CFO-corrected 1.92 MHz samples
+                            let mut file_bytes = Vec::with_capacity(rx_buffer.len() * 8);
+                            for sample in &rx_buffer {
+                                file_bytes.extend_from_slice(&sample.re.to_le_bytes());
+                                file_bytes.extend_from_slice(&sample.im.to_le_bytes());
+                            }
+                            if let Err(e) = std::fs::write("recent_samples.bin", file_bytes) {
+                                let _ = tx.send(AppMessage::Log(format!("[-] Failed to save CFO-corrected recent_samples.bin: {}", e)));
+                            }
+                        }
+
                         let (decoded_mib, pbch_const) = if let Some((mib, const_pts)) =
                             lte::decode_mib_with_constellation(
                                 &rx_buffer,
@@ -415,6 +426,97 @@ pub fn run_sdr_thread(
                                 "[+] Decoded MIB: BW={}, SFN={}, Ports={}",
                                 mib.bandwidth, mib.sfn, mib.antennas
                             )));
+
+                            // If wide bandwidth is detected and we are in targeted analyzer mode (not sweep), re-capture at high sample rate to record SIB1
+                            let high_sample_rate = match mib.bandwidth.as_str() {
+                                "3 MHz (15 PRB)" => Some(3.84e6),
+                                "5 MHz (25 PRB)" => Some(7.68e6),
+                                "10 MHz (50 PRB)" => Some(15.36e6),
+                                "15 MHz (75 PRB)" => Some(23.04e6),
+                                "20 MHz (100 PRB)" => Some(30.72e6),
+                                _ => None,
+                            };
+
+                            if let Some(rate) = high_sample_rate {
+                                let _ = tx.send(AppMessage::Log(format!(
+                                    "[+] Wide bandwidth ({}) detected. Re-capturing at {:.2} MHz to record full SIB1 signal...",
+                                    mib.bandwidth, rate / 1e6
+                                )));
+
+                                // 1. Stop current rx stream
+                                std::mem::drop(rx_stream);
+
+                                // 2. Set new sample rate on USRP
+                                usrp.set_rx_sample_rate(rate, 0).unwrap();
+                                thread::sleep(Duration::from_millis(50));
+
+                                // 3. Recreate rx stream
+                                let mut high_rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
+
+                                // 4. Allocate buffer for 20ms at the high sample rate
+                                let high_num_samples = (rate * 0.020) as usize;
+                                let mut high_rx_buffer = vec![Complex32::new(0.0, 0.0); high_num_samples];
+
+                                // 5. Capture the samples
+                                high_rx_stream
+                                    .send_command(&StreamCommand {
+                                        command_type: StreamCommandType::CountAndDone(high_num_samples as u64),
+                                        time: StreamTime::Now,
+                                    })
+                                    .unwrap();
+
+                                let mut r = 0;
+                                while r < high_num_samples {
+                                    let c = std::cmp::min(2000, high_num_samples - r);
+                                    match high_rx_stream.receive_simple(&mut high_rx_buffer[r..r + c]) {
+                                        Ok(metadata) => {
+                                            let received = metadata.samples();
+                                            if received == 0 {
+                                                thread::sleep(Duration::from_micros(10));
+                                                continue;
+                                            }
+                                            r += received;
+                                        }
+                                        Err(_) => {
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                // 6. Compensate LO offset on the high-sample-rate buffer
+                                dsp::compensate_lo_offset(&mut high_rx_buffer, config::LO_OFFSET, rate);
+
+                                // Apply CFO correction using the estimated drift scaled to the high sample rate
+                                let high_drift = drift * (1.92e6 / rate) as f32;
+                                for (n, sample) in high_rx_buffer.iter_mut().enumerate() {
+                                    let phase_correction = -high_drift * (n as f32);
+                                    let rot = Complex32::new(phase_correction.cos(), phase_correction.sin());
+                                    *sample = *sample * rot;
+                                }
+
+                                // 7. Save high-sample-rate buffer to recent_samples.bin
+                                let mut file_bytes = Vec::with_capacity(high_rx_buffer.len() * 8);
+                                for sample in &high_rx_buffer {
+                                    file_bytes.extend_from_slice(&sample.re.to_le_bytes());
+                                    file_bytes.extend_from_slice(&sample.im.to_le_bytes());
+                                }
+                                if let Err(e) = std::fs::write("recent_samples.bin", file_bytes) {
+                                    let _ = tx.send(AppMessage::Log(format!(
+                                        "[-] Failed to write recent_samples.bin: {}", e
+                                    )));
+                                } else {
+                                    let _ = tx.send(AppMessage::Log(format!(
+                                        "[+] Saved high-sample-rate capture ({} samples) to recent_samples.bin",
+                                        high_rx_buffer.len()
+                                    )));
+                                }
+
+                                // 8. Restore the USRP sample rate back to 1.92 MHz and recreate rx_stream
+                                std::mem::drop(high_rx_stream);
+                                usrp.set_rx_sample_rate(config::SAMPLE_RATE, 0).unwrap();
+                                thread::sleep(Duration::from_millis(50));
+                                rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
+                            }
                         } else {
                             let _ = tx.send(AppMessage::Log(
                                 "[-] MIB Decoding failed (CRC mismatch)".to_string(),

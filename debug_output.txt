@@ -1,5 +1,15 @@
-subframe_5_start = 21841
-pcfich_rx_syms size = 16   1, sum(abs) = 295407.469572
-pcfich_h size = 16   4, sum(abs) = 762234.042555
-decoded_cfi = 3
+subframe_5_start = 15073
+pcfich_rx_syms size = 16   1, sum(abs) = 590873.089040
+pcfich_h size = 16   4, sum(abs) = 1860830.534567
+decoded_cfi = 1
 SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: MCC=485, MNC=12, TAC=33815, CellID=24786438, Band=176
