@@ -85,3 +85,12 @@ cargo test -- --nocapture
 > 1. `lte_analyzer` configures the USRP hardware to tune **+250 kHz above** the target LTE carrier center frequency (`LO_OFFSET`).
 > 2. The incoming IQ sample stream is digitally mixed downwards by **-250 kHz** in software before feeding into the PSS/SSS/PBCH decoding chain.
 > 3. This shifts the DC leakage spike safely out of the LTE synchronization band.
+
+decode_sib build : g++ -O3 -std=c++14 decode_sib1.cpp -o decode_sib1 -L/usr/local/lib -lrrc_asn1 -lasn1_utils -lsrslog -lsrsran_common -lfmt
+
+temp decoded sib1 :
+
+Index 146 (1 bit): 0 (indicates tdd-Config is not present).
+Indices 147–149 (3 bits): 1 0 1 (decodes to ms20 / 20 ms for si-WindowLength).
+Indices 150–154 (5 bits): 0 1 0 0 1 (decodes to 9 for systemInfoValueTag).
+Index 155 (1 bit): 0 (indicates nonCriticalExtension is not present).
