@@ -19,3 +19,23 @@ SIB1 Decode SUCCESS: length=176
 SIB1 Decode SUCCESS: length=176
 SIB1 Decode SUCCESS: length=1352
 SIB1 Decode SUCCESS: length=176
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode FAILED: CRC mismatch
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode SUCCESS: length=176
+SIB1 Decode FAILED: CRC mismatch

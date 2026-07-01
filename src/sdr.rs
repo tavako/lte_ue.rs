@@ -210,7 +210,7 @@ pub fn run_sdr_thread(
         config::LO_OFFSET / 1000.0
     )));
 
-    let num_samples = (config::SAMPLE_RATE * 0.020) as usize; // 20ms buffer
+    let num_samples = (config::SAMPLE_RATE * 0.040) as usize; // 40ms buffer
     let mut rx_buffer = vec![Complex32::new(0.0, 0.0); num_samples];
 
     let is_sweep = !matches!(mode, ScanMode::TargetCell(_));
@@ -453,8 +453,8 @@ pub fn run_sdr_thread(
                                 // 3. Recreate rx stream
                                 let mut high_rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
 
-                                // 4. Allocate buffer for 20ms at the high sample rate
-                                let high_num_samples = (rate * 0.020) as usize;
+                                // 4. Allocate buffer for 40ms at the high sample rate
+                                let high_num_samples = (rate * 0.040) as usize;
                                 let mut high_rx_buffer = vec![Complex32::new(0.0, 0.0); high_num_samples];
 
                                 // 5. Capture the samples
@@ -516,6 +516,13 @@ pub fn run_sdr_thread(
                                 usrp.set_rx_sample_rate(config::SAMPLE_RATE, 0).unwrap();
                                 thread::sleep(Duration::from_millis(50));
                                 rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
+                            }
+
+                            if !is_sweep {
+                                let _ = tx.send(AppMessage::Log(
+                                    "[+] MIB decoded successfully. Exiting continuous SDR capture loop...".to_string(),
+                                ));
+                                break;
                             }
                         } else {
                             let _ = tx.send(AppMessage::Log(

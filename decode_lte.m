@@ -30,44 +30,34 @@ fclose(fid);
 rx_signal = raw_data(1:2:end) + 1i * raw_data(2:2:end);
 num_samples = length(rx_signal);
 
-%% 1. Dynamic Configuration based on sample count (assuming 20ms duration)
-if num_samples <= 38400
-    Fs = 1.92e6;
-    FFT_SIZE = 128;
-    CP_LEN_0 = 10;
-    CP_LEN_N = 9;
-    NDLRB = 6;
-elseif num_samples <= 76800
-    Fs = 3.84e6;
-    FFT_SIZE = 256;
-    CP_LEN_0 = 20;
-    CP_LEN_N = 18;
-    NDLRB = 15;
-elseif num_samples <= 153600
-    Fs = 7.68e6;
-    FFT_SIZE = 512;
-    CP_LEN_0 = 40;
-    CP_LEN_N = 36;
-    NDLRB = 25;
-elseif num_samples <= 307200
-    Fs = 15.36e6;
-    FFT_SIZE = 1024;
-    CP_LEN_0 = 80;
-    CP_LEN_N = 72;
-    NDLRB = 50;
-elseif num_samples <= 460800
-    Fs = 23.04e6;
-    FFT_SIZE = 1536;
-    CP_LEN_0 = 120;
-    CP_LEN_N = 108;
-    NDLRB = 75;
-else
-    Fs = 30.72e6;
-    FFT_SIZE = 2048;
-    CP_LEN_0 = 160;
-    CP_LEN_N = 144;
-    NDLRB = 100;
+%% 1. Dynamic Configuration based on sample count (supports both 20ms and 40ms capture durations)
+standard_rates = [1.92e6, 3.84e6, 7.68e6, 15.36e6, 23.04e6, 30.72e6];
+candidate_fft_sizes = [128, 256, 512, 1024, 1536, 2048];
+candidate_ndlrbs = [6, 15, 25, 50, 75, 100];
+candidate_cp0 = [10, 20, 40, 80, 120, 160];
+candidate_cpn = [9, 18, 36, 72, 108, 144];
+
+best_diff = Inf;
+best_idx = 1;
+best_duration = 0.020;
+
+for dur_target = [0.040, 0.020]
+    for idx = 1:length(standard_rates)
+        expected_samples = standard_rates(idx) * dur_target;
+        diff_val = abs(num_samples - expected_samples);
+        if diff_val < best_diff
+            best_diff = diff_val;
+            best_idx = idx;
+            best_duration = dur_target;
+        end
+    end
 end
+
+Fs = standard_rates(best_idx);
+FFT_SIZE = candidate_fft_sizes(best_idx);
+NDLRB = candidate_ndlrbs(best_idx);
+CP_LEN_0 = candidate_cp0(best_idx);
+CP_LEN_N = candidate_cpn(best_idx);
 
 SLOT_LEN_SAMPLES = (FFT_SIZE * 7) + CP_LEN_0 + (CP_LEN_N * 6);
 SF_LEN_SAMPLES = SLOT_LEN_SAMPLES * 2;
@@ -104,18 +94,20 @@ max_corr = 0;
 pss_peak_index = 1;
 best_root_idx = 1;
 
+% Search over the first 5 subframes (5 ms) to guarantee we cover at least one PSS symbol (PSS is every 5 ms)
+search_len = min(length(rx_signal) - FFT_SIZE, 5 * SF_LEN_SAMPLES);
+
 for r = 1:3
     ref = pss_refs(r, :);
-    % We correlate over the first few subframes
-    search_len = min(length(rx_signal) - FFT_SIZE, 2 * SF_LEN_SAMPLES);
-    for idx = 1:search_len
-        corr = sum(rx_signal(idx : idx + FFT_SIZE - 1) .* conj(ref).');
-        mag = abs(corr);
-        if mag > max_corr
-            max_corr = mag;
-            pss_peak_index = idx;
-            best_root_idx = r;
-        end
+    % Fast cross-correlation using 1D convolution
+    h = conj(ref(end:-1:1)).';
+    corr_vector = conv(rx_signal(1 : search_len + FFT_SIZE - 1), h, 'valid');
+    
+    [mag_val, idx_val] = max(abs(corr_vector));
+    if mag_val > max_corr
+        max_corr = mag_val;
+        pss_peak_index = idx_val;
+        best_root_idx = r;
     end
 end
 
@@ -1381,7 +1373,7 @@ if subframe_5_start >= 1
                             sib1_rx_bits_try = double(sib1_rx_bits_try);
                             sib1_crc_try = double(sib1_crc_try);
                             
-                            if sib1_crc_try == 0
+                            if sib1_crc_try == 0 && any(sib1_rx_bits_try)
                                 sib1_rx_bits = sib1_rx_bits_try;
                                 sib1_crc = sib1_crc_try;
                                 trblklen = tbs_val;

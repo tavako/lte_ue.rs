@@ -124,7 +124,7 @@ mod tests {
             rx_buffer.push(Complex32::new(re, im));
         }
 
-        if rx_buffer.len() != 38400 {
+        if rx_buffer.len() != 38400 && rx_buffer.len() != 76800 {
             println!("[RECENT TEST] Skipping test because recent_samples.bin is a wide-bandwidth recording ({} samples)", rx_buffer.len());
             return;
         }
