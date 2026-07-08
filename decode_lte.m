@@ -1248,11 +1248,6 @@ if subframe_5_start >= 1
         sib1_rv_actual = sib1_rv_seq(floor(mod(even_sfn_decoded, 8)/2) + 1);
         fprintf('  Actual SIB1 RV (from SFN): %d (DCI RV was %d)\n', sib1_rv_actual, sib1_rv);
         
-        % Candidates for blind RV detection
-        rv_candidates = [sib1_rv_actual, sib1_rv, 0, 2, 3, 1];
-        [~, unique_rv_indices] = unique(rv_candidates, 'stable');
-        rv_candidates = rv_candidates(unique_rv_indices);
-        
         % Candidates for CFI search
         cfi_candidates = [decoded_cfi, 1, 2, 3];
         [~, unique_cfi_indices] = unique(cfi_candidates, 'stable');
@@ -1265,6 +1260,35 @@ if subframe_5_start >= 1
         sib1_crc = 1;
         sib1_decoded_successfully = false;
         
+        % -------------------------------------------------------------------
+        % PRB blind search: The PDCCH decode can occasionally latch onto a
+        % false-positive DCI (SI-RNTI is 16 bits -- probability ~1/65536 per
+        % candidate, but with many aggregation levels it can happen). When
+        % the DCI-derived PRB allocation fails ALL TBS candidates even with
+        % RV=0, the PRB set is almost certainly wrong.
+        % Strategy: try DCI PRBs first; if they fail, sweep common SIB1
+        % allocations (1-8 PRBs starting at PRB 0 -- SIB1 is always in the
+        % common search space, starting at PRB 0).
+        % -------------------------------------------------------------------
+        dci_prbs = sib1_prbs;
+        prb_candidates = {};
+        prb_candidates{1} = dci_prbs;                    % DCI result (highest priority)
+        for n_prb_blind = 1:min(bw_rbs, 8)              % Blind: 1..8 PRBs from PRB 0
+            if ~isequal((0:n_prb_blind-1).', dci_prbs)  % Skip if same as DCI result
+                prb_candidates{end+1} = (0:n_prb_blind-1).';
+            end
+        end
+        
+        for prb_cand_idx = 1:length(prb_candidates)
+        sib1_prbs_try = prb_candidates{prb_cand_idx};
+        if prb_cand_idx == 1
+            fprintf('  [PRB] Trying DCI-derived PRBs: %d to %d (%d PRBs)\n', ...
+                sib1_prbs_try(1), sib1_prbs_try(end), length(sib1_prbs_try));
+        else
+            fprintf('  [PRB] Blind fallback: trying %d PRBs (0 to %d)\n', ...
+                length(sib1_prbs_try), sib1_prbs_try(end));
+        end
+        
         pdsch = struct;
         if ports_val > 1
             pdsch.TxScheme = 'TxDiversity';
@@ -1273,131 +1297,285 @@ if subframe_5_start >= 1
         end
         pdsch.Modulation = 'QPSK';
         pdsch.NLayers = ports_val;
-        pdsch.PRBSet = sib1_prbs;
+        pdsch.PRBSet = sib1_prbs_try;
         pdsch.RNTI = 65535; % SI-RNTI
         
-        for w_idx = 1:size(window_options, 1)
-            freq_w = window_options(w_idx, 1);
-            time_w = window_options(w_idx, 2);
-            
-            % Perform channel estimation with the selected window size
-            cec_loop = struct('PilotAverage', 'UserDefined', 'FreqWindow', freq_w, 'TimeWindow', time_w, ...
-                              'InterpType', 'Cubic', 'InterpWindow', 'Centred', 'InterpWinSize', 1);
-            h_est_sf5_4d_loop = lteDLChannelEstimate(enb_sf5, cec_loop, rx_grid_3d);
-            h_est_sf5_loop = reshape(h_est_sf5_4d_loop, [num_subcarriers, 14, ports_val]);
-            
-            % Estimate noise power for this channel estimation
-            noise_samples_loop = [];
-            v_shift_loop = mod(pci, 6);
-            for port = 0:(ports_val - 1)
-                for ns_in_sf = 0:1
-                    ns = 10 + ns_in_sf;
-                    for l = 0:6
-                        has_crs = false;
-                        v = 0;
-                        if port == 0 && l == 0
-                            has_crs = true; v = 0;
-                        elseif port == 0 && l == 4
-                            has_crs = true; v = 3;
-                        elseif port == 1 && l == 0
-                            has_crs = true; v = 3;
-                        elseif port == 1 && l == 4
-                            has_crs = true; v = 0;
-                        elseif port == 2 && l == 1 && ns_in_sf == 0
-                            has_crs = true; v = 0;
-                        elseif port == 2 && l == 1 && ns_in_sf == 1
-                            has_crs = true; v = 3;
-                        elseif port == 3 && l == 1 && ns_in_sf == 0
-                            has_crs = true; v = 3;
-                        elseif port == 3 && l == 1 && ns_in_sf == 1
-                            has_crs = true; v = 0;
+        % ---------------------------------------------------------------
+        % HARQ-Combining: SIB1 is broadcast every 80 ms, cycling through
+        % RV sequence [0,2,3,1] across 4 consecutive even-SFN frames.
+        % RV=3 (and RV=1) carry no systematic bits and are not decodable
+        % alone. The correct approach is INCREMENTAL REDUNDANCY combining
+        % via lteDLSCHDecode statein/stateout, which handles the circular-
+        % buffer offsets per RV internally -- NOT raw LLR vector addition
+        % (which only works for Chase Combining with identical RVs).
+        %
+        % Bug fixed: SFN advances by 1 per 10 ms frame (not 2). Even-SFN
+        % subframe-5s are spaced 20 ms (2 frames) apart.
+        %
+        % Step 1: Enumerate every even-SFN subframe-5 in the buffer.
+        % Step 2: Pre-extract PDSCH LLRs for each candidate (done once).
+        % Step 3: For each TBS candidate, do incremental HARQ decode,
+        %         feeding stateout of frame N as statein to frame N+1.
+        % ---------------------------------------------------------------
+        
+        % Build list: step frame_offset in [-4,+4] x 10ms around anchor.
+        % SFN advances by 1 per 10 ms; filter to even SFNs (SIB1 rule).
+        sf5_candidates = struct('start', {}, 'sfn', {}, 'rv', {});
+        for frame_offset = -4:4   % +-40 ms search window
+            cand_sfn   = even_sfn_decoded + frame_offset;   % 1 SFN per 10ms
+            cand_start = subframe_5_start + frame_offset * SF_LEN_SAMPLES * 10;
+            if cand_start >= 1 && cand_start + SF_LEN_SAMPLES - 1 <= length(rx_signal)
+                if mod(cand_sfn, 2) == 0
+                    cand_rv_idx = floor(mod(cand_sfn, 8) / 2) + 1;
+                    cand_rv     = sib1_rv_seq(cand_rv_idx);
+                    sf5_candidates(end+1) = struct('start', cand_start, 'sfn', cand_sfn, 'rv', cand_rv);
+                end
+            end
+        end
+        fprintf('  [HARQ] Found %d candidate SIB1 subframe-5 instances in buffer.\n', length(sf5_candidates));
+        if prb_cand_idx == 1
+            for cc = 1:length(sf5_candidates)
+                fprintf('  [HARQ]   Candidate %d: SFN=%d, RV=%d, StartSample=%d\n', ...
+                    cc, sf5_candidates(cc).sfn, sf5_candidates(cc).rv, sf5_candidates(cc).start);
+            end
+        end
+        
+        if isempty(sf5_candidates)
+            fprintf('  [HARQ] No candidates found. Cannot decode SIB1.\n');
+        end
+        
+        % Pre-extract PDSCH LLRs for every candidate x every (window, CFI) combo.
+        % This avoids re-extracting inside the TBS search loop.
+        cand_llr_store = cell(size(window_options, 1), length(cfi_candidates), length(sf5_candidates));
+        cand_rv_store  = zeros(1, length(sf5_candidates));
+        cand_sfn_store = zeros(1, length(sf5_candidates));
+        
+        for w_idx_pre = 1:size(window_options, 1)
+            fw = window_options(w_idx_pre, 1);
+            tw = window_options(w_idx_pre, 2);
+            for cfi_idx_pre = 1:length(cfi_candidates)
+                cfi_pre = cfi_candidates(cfi_idx_pre);
+                for cc = 1:length(sf5_candidates)
+                    cand = sf5_candidates(cc);
+                    cand_rv_store(cc)  = cand.rv;
+                    cand_sfn_store(cc) = cand.sfn;
+                    try
+                        % Extract 14 OFDM symbols
+                        syms_fft_cand = zeros(14, FFT_SIZE);
+                        cur_c = cand.start;
+                        for s_c = 1:14
+                            cp_c  = ternary(s_c == 1 || s_c == 8, CP_LEN_0, CP_LEN_N);
+                            cur_c = cur_c + cp_c;
+                            sym_fc = fft(rx_signal(cur_c : cur_c + FFT_SIZE - 1)) / sqrt(FFT_SIZE);
+                            syms_fft_cand(s_c, :) = sym_fc;
+                            cur_c = cur_c + FFT_SIZE;
                         end
+                        sg_c = [syms_fft_cand(:, FFT_SIZE - bw_rbs*6 + 1 : end), ...
+                                syms_fft_cand(:, 2 : bw_rbs*6 + 1)].';
                         
-                        if has_crs
-                            crs_seq = get_crs(pci, ns, l, bw_rbs);
-                            sym_idx = ns_in_sf * 7 + l + 1;
-                            for m_prime = 0 : (2 * bw_rbs - 1)
-                                k_rel = 6 * m_prime + mod(v + v_shift_loop, 6) + 1;
-                                y = subframe_grid_5(k_rel, sym_idx);
-                                x_pilot = crs_seq(m_prime + 1);
-                                h = h_est_sf5_loop(k_rel, sym_idx, port + 1);
-                                noise_samples_loop = [noise_samples_loop; abs(y - h * x_pilot)^2];
+                        % Channel estimation
+                        enb_c        = enb_sf5;
+                        enb_c.NFrame = cand.sfn;
+                        enb_c.CFI    = cfi_pre;
+                        cec_c = struct('PilotAverage', 'UserDefined', 'FreqWindow', fw, 'TimeWindow', tw, ...
+                                       'InterpType', 'Cubic', 'InterpWindow', 'Centred', 'InterpWinSize', 1);
+                        h4d_c = lteDLChannelEstimate(enb_c, cec_c, reshape(sg_c, [num_subcarriers, 14, 1]));
+                        h_c   = reshape(h4d_c, [num_subcarriers, 14, ports_val]);
+                        
+                        % Noise estimate from CRS
+                        noise_c = [];
+                        vsh = mod(pci, 6);
+                        for pt = 0:(ports_val - 1)
+                            for nsi = 0:1
+                                ns_c2 = 10 + nsi;
+                                for lc = 0:6
+                                    hc = false; vc = 0;
+                                    if pt==0 && lc==0; hc=true; vc=0;
+                                    elseif pt==0 && lc==4; hc=true; vc=3;
+                                    elseif pt==1 && lc==0; hc=true; vc=3;
+                                    elseif pt==1 && lc==4; hc=true; vc=0;
+                                    elseif pt==2 && lc==1 && nsi==0; hc=true; vc=0;
+                                    elseif pt==2 && lc==1 && nsi==1; hc=true; vc=3;
+                                    elseif pt==3 && lc==1 && nsi==0; hc=true; vc=3;
+                                    elseif pt==3 && lc==1 && nsi==1; hc=true; vc=0;
+                                    end
+                                    if hc
+                                        crs_c2 = get_crs(pci, ns_c2, lc, bw_rbs);
+                                        symc2  = nsi * 7 + lc + 1;
+                                        for mp2 = 0:(2*bw_rbs - 1)
+                                            kc2 = 6*mp2 + mod(vc + vsh, 6) + 1;
+                                            noise_c(end+1) = abs(sg_c(kc2, symc2) - h_c(kc2, symc2, pt+1) * crs_c2(mp2+1))^2;
+                                        end
+                                    end
+                                end
                             end
                         end
+                        nest_c = max(mean(noise_c), 1e-6);
+                        
+                        % PDSCH LLR extraction with this frame's RV
+                        pdsch_c    = pdsch;
+                        pdsch_c.RV = cand.rv;
+                        pdschIdx_c = ltePDSCHIndices(enb_c, pdsch_c, pdsch_c.PRBSet, 'ports');
+                        [rc, cc2, ~] = ind2sub([num_subcarriers, 14, ports_val], pdschIdx_c(:, 1));
+                        rx2d_c  = sub2ind([num_subcarriers, 14], rc, cc2);
+                        syms_c  = sg_c(rx2d_c);
+                        hpdsch_c = h_c(pdschIdx_c);
+                        [llr_c, ~] = ltePDSCHDecode(enb_c, pdsch_c, syms_c, reshape(hpdsch_c, [], 1, ports_val), nest_c);
+                        if iscell(llr_c); llr_c = llr_c{1}; end
+                        cand_llr_store{w_idx_pre, cfi_idx_pre, cc} = double(llr_c);
+                        
+                        % Debug print for the anchor frame, first window/CFI only
+                        if cand.start == subframe_5_start && w_idx_pre == 1 && cfi_idx_pre == 1
+                            fprintf('  [DEBUG PDSCH] Anchor SFN=%d RV=%d: LLR Mean=%.4f Std=%.4f PctPos=%.2f%%  Size=%dx%d\n', ...
+                                cand.sfn, cand.rv, mean(llr_c), std(llr_c), mean(llr_c > 0)*100, size(llr_c, 1), size(llr_c, 2));
+                        end
+                    catch ME_pre
+                        fprintf('  [HARQ] Pre-extract failed SFN=%d CFI=%d W=%dx%d: %s\n', ...
+                            cand.sfn, cfi_pre, fw, tw, ME_pre.message);
+                        cand_llr_store{w_idx_pre, cfi_idx_pre, cc} = [];
                     end
                 end
             end
+        end
+        
+        % Sort candidates in preferred HARQ order: RV=0 first (most systematic bits),
+        % then 2, 3, 1. Within same RV, chronological order.
+        rv_order_pref = [0, 2, 3, 1];
+        rv_sort_keys  = arrayfun(@(c) find(rv_order_pref == c.rv, 1), sf5_candidates);
+        [~, sorted_cand_idx] = sort(rv_sort_keys);
+        
+        % ---------------------------------------------------------------
+        % FAST DIAGNOSTIC: Before the exhaustive search, try single-frame
+        % decode with the best available RV (most systematic bits) for ALL
+        % TBS values. This tells us if the signal is fundamentally decodable
+        % with this PRB set, and narrows down the correct TBS quickly.
+        % ---------------------------------------------------------------
+        % Find the candidate with the lowest RV order index (most systematic)
+        rv_order_pref = [0, 2, 3, 1];
+        rv_sort_keys  = arrayfun(@(c) find(rv_order_pref == c.rv, 1), sf5_candidates);
+        [~, sorted_cand_idx] = sort(rv_sort_keys);
+        
+        best_cc       = sorted_cand_idx(1);  % most systematic RV
+        best_llr      = cand_llr_store{1, 1, best_cc};  % window=9x9, first CFI
+        best_rv       = cand_rv_store(best_cc);
+        best_sfn      = cand_sfn_store(best_cc);
+        
+        fprintf('  [DIAG] Fast single-frame scan: SFN=%d RV=%d, LLR size=%d\n', ...
+            best_sfn, best_rv, length(best_llr));
+        
+        if ~isempty(best_llr)
+            mcs_to_itbs_diag = [0:9, 9:15, 15:26];
+            itbs_diag = mcs_to_itbs_diag(min(sib1_mcs+1, 29));
+            tbs_diag_list = unique([lteTBS(length(sib1_prbs_try), 0:26); 72]);
+            crc_passed_diag = false;
             
-            if ~isempty(noise_samples_loop)
-                nest_loop = mean(noise_samples_loop);
-            else
-                nest_loop = 1e-3;
-            end
-            nest_loop = max(nest_loop, 1e-6);
-            
-            % Search over CFI candidates
-            for cfi_val = cfi_candidates
-                enb_sf5.CFI = cfi_val;
-                
-                % Search over RV candidates
-                for rv_val = rv_candidates
-                    pdsch.RV = rv_val;
-                    
+            % Try positive and negated LLRs (to catch phase/sign issues)
+            for sign_flip = [1, -1]
+                if crc_passed_diag; break; end
+                llr_to_try = sign_flip * best_llr;
+                for tbs_d = tbs_diag_list.'
+                    pdsch_d = pdsch; pdsch_d.RV = best_rv;
                     try
-                        pdschIndices = ltePDSCHIndices(enb_sf5, pdsch, pdsch.PRBSet, 'ports');
-                        [r_pdsch, c_pdsch, p_pdsch] = ind2sub([num_subcarriers, 14, enb_sf5.CellRefP], pdschIndices(:, 1));
-                        rx_pdsch_indices_2d = sub2ind([num_subcarriers, 14], r_pdsch, c_pdsch);
-                        pdsch_rx_syms = subframe_grid_5(rx_pdsch_indices_2d);
-                        pdsch_h = h_est_sf5_loop(pdschIndices);
-                        
-                        [dlsch_coded_bits, pdsch_symbols] = ltePDSCHDecode(enb_sf5, pdsch, pdsch_rx_syms, reshape(pdsch_h, [], 1, enb_sf5.CellRefP), nest_loop);
-                        if rv_val == sib1_rv_actual && cfi_val == decoded_cfi
-                            syms_to_print = pdsch_symbols;
-                            if iscell(syms_to_print); syms_to_print = syms_to_print{1}; end
-                            bits_to_print = dlsch_coded_bits;
-                            if iscell(bits_to_print); bits_to_print = bits_to_print{1}; end
-                            
-                            fprintf('  [DEBUG PDSCH] Mean abs of pdsch_symbols: %f\n', mean(abs(syms_to_print)));
-                            fprintf('  [DEBUG PDSCH] First 5 pdsch_symbols: %s\n', num2str(syms_to_print(1:5).'));
-                            fprintf('  [DEBUG PDSCH] Size of dlsch_coded_bits: %s\n', num2str(size(bits_to_print)));
-                            fprintf('  [DEBUG PDSCH] LLR stats: Mean=%f, Std=%f, PctPositive=%f%%\n', ...
-                                mean(bits_to_print), std(bits_to_print), mean(bits_to_print > 0) * 100);
-                        end
-                        
-                        % Blind search over all possible standard LTE TBS values for the allocated PRB set
-                        tbs_candidates = unique([trblklen; 72; lteTBS(length(pdsch.PRBSet), 0:26)]);
-                        for tbs_val = tbs_candidates.'
-                            [sib1_rx_bits_try, sib1_crc_try] = lteDLSCHDecode(enb_sf5, pdsch, tbs_val, dlsch_coded_bits);
-                            if iscell(sib1_rx_bits_try); sib1_rx_bits_try = sib1_rx_bits_try{1}; end
-                            if iscell(sib1_crc_try); sib1_crc_try = sib1_crc_try{1}; end
-                            sib1_rx_bits_try = double(sib1_rx_bits_try);
-                            sib1_crc_try = double(sib1_crc_try);
-                            
-                            if sib1_crc_try == 0 && any(sib1_rx_bits_try)
-                                sib1_rx_bits = sib1_rx_bits_try;
-                                sib1_crc = sib1_crc_try;
-                                trblklen = tbs_val;
-                                fprintf('  [+] SIB1 Decoded successfully with Win = %dx%d, CFI = %d, RV = %d, TBS = %d\n', freq_w, time_w, cfi_val, rv_val, tbs_val);
-                                sib1_decoded_successfully = true;
+                        enb_diag = enb_sf5; enb_diag.CFI = cfi_candidates(1);
+                        [bd, cd] = lteDLSCHDecode(enb_diag, pdsch_d, tbs_d, llr_to_try);
+                        if iscell(cd); cd = cd{1}; end
+                        if double(cd) == 0
+                            if iscell(bd); bd = bd{1}; end
+                            if any(double(bd))
+                                fprintf('  [DIAG] SUCCESS: sign=%+d, TBS=%d, RV=%d\n', sign_flip, tbs_d, best_rv);
+                                crc_passed_diag = true;
                                 break;
                             end
                         end
-                        if sib1_decoded_successfully
-                            break;
-                        end
-                    catch ME
-                        % Ignore dimension mismatch errors for invalid CFI/PRB combinations and search next
-                        fprintf('  [DEBUG loop catch] CFI=%d, RV=%d, Err: %s\n', cfi_val, rv_val, ME.message);
+                    catch
                     end
                 end
-                if sib1_decoded_successfully
-                    break;
-                end
             end
-            if sib1_decoded_successfully
-                break;
+            if ~crc_passed_diag
+                fprintf('  [DIAG] No TBS decoded single-frame (RV=%d, sign+/-). Signal may need HARQ or PRBs are wrong.\n', best_rv);
             end
         end
+        
+        % HARQ decode loop: try all window x CFI combinations
+        for w_idx = 1:size(window_options, 1)
+            if sib1_decoded_successfully; break; end
+            fw = window_options(w_idx, 1);
+            tw = window_options(w_idx, 2);
+            
+            for cfi_idx = 1:length(cfi_candidates)
+                if sib1_decoded_successfully; break; end
+                cfi_val = cfi_candidates(cfi_idx);
+                enb_sf5.CFI = cfi_val;
+                
+                % TBS candidates: use the current PRB set being tested.
+                % Anchor with the DCI MCS-derived TBS for this PRB count,
+                % then sweep all valid LTE TBS values for completeness.
+                mcs_to_itbs_inner = [0:9, 9:15, 15:26];
+                if sib1_mcs >= 0 && sib1_mcs <= 28
+                    itbs_inner = mcs_to_itbs_inner(sib1_mcs + 1);
+                    tbs_from_prb = lteTBS(length(sib1_prbs_try), itbs_inner);
+                else
+                    tbs_from_prb = 72;
+                end
+                tbs_candidates = unique([tbs_from_prb; 72; lteTBS(length(sib1_prbs_try), 0:26)]);
+                
+                for tbs_val = tbs_candidates.'
+                    if sib1_decoded_successfully; break; end
+                    
+                    % Incremental HARQ combining using lteDLSCHDecode statein/stateout.
+                    % This correctly handles the circular buffer offsets for each RV
+                    % (Incremental Redundancy, not Chase Combining).
+                    harq_state = [];
+                    n_combined  = 0;
+                    
+                    for cc_ord = 1:length(sorted_cand_idx)
+                        cc    = sorted_cand_idx(cc_ord);
+                        llr_c = cand_llr_store{w_idx, cfi_idx, cc};
+                        if isempty(llr_c); continue; end
+                        
+                        rv_c = cand_rv_store(cc);
+                        pdsch_c2     = pdsch;
+                        pdsch_c2.RV  = rv_c;
+                        
+                        try
+                            if isempty(harq_state)
+                                [bits_try, crc_try, harq_state] = lteDLSCHDecode(enb_sf5, pdsch_c2, tbs_val, llr_c);
+                            else
+                                [bits_try, crc_try, harq_state] = lteDLSCHDecode(enb_sf5, pdsch_c2, tbs_val, llr_c, harq_state);
+                            end
+                            if iscell(bits_try); bits_try = bits_try{1}; end
+                            if iscell(crc_try);  crc_try  = crc_try{1};  end
+                            bits_try = double(bits_try);
+                            crc_try  = double(crc_try);
+                            n_combined = n_combined + 1;
+                            % Only print on success; suppress per-TBS spam
+                            
+                            if crc_try == 0 && any(bits_try)
+                                sib1_rx_bits = bits_try;
+                                sib1_crc     = crc_try;
+                                trblklen     = tbs_val;
+                                fprintf('  [+] SIB1 Decoded! Win=%dx%d CFI=%d TBS=%d after %d HARQ frame(s)\n', ...
+                                    fw, tw, cfi_val, tbs_val, n_combined);
+                                sib1_decoded_successfully = true;
+                                break;
+                            end
+                        catch ME_harq
+                            fprintf('  [HARQ] lteDLSCHDecode failed SFN=%d RV=%d TBS=%d: %s\n', ...
+                                cand_sfn_store(cc), rv_c, tbs_val, ME_harq.message);
+                        end
+                    end
+                end
+                if sib1_decoded_successfully; break; end
+            end
+            if sib1_decoded_successfully; break; end
+        end
+        if sib1_decoded_successfully
+            sib1_prbs = sib1_prbs_try;  % record which PRB set succeeded
+            fprintf('  [PRB] Succeeded with %d PRBs (0 to %d)\n', length(sib1_prbs_try), sib1_prbs_try(end));
+            break;
+        end
+        end  % end PRB candidate loop
+        
         if sib1_decoded_successfully
             break;
         end
