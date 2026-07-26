@@ -2,3 +2,4 @@
 *.bin
 /srsran_implementation
 *.txt
+*.TXT

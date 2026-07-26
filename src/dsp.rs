@@ -89,16 +89,28 @@ pub fn find_pss_peak(
     }
 }
 
-// Carrier Frequency Offset (CFO) Estimation & Correction
+// Carrier Frequency Offset (CFO) Estimation & Correction (1.92 MHz default)
 pub fn correct_cfo(rx_buffer: &mut [Complex32], pss_index: usize) -> f32 {
+    correct_cfo_generic(rx_buffer, pss_index, 128, 10, 9)
+}
+
+// Generic Carrier Frequency Offset (CFO) Estimation & Correction for any sample rate
+pub fn correct_cfo_generic(
+    rx_buffer: &mut [Complex32],
+    pss_index: usize,
+    fft_size: usize,
+    cp_0: usize,
+    cp_n: usize,
+) -> f32 {
     let mut phase_sum = Complex32::new(0.0, 0.0);
-    let fft_size = 128;
 
     let mut current_idx = pss_index + fft_size;
+    let cp_corr_window = std::cmp::min(cp_n / 2, 8).max(4);
+
     for s in 7..=11 {
-        let cp_len = if s == 7 { 10 } else { 9 };
-        // Correlate only the last 4 samples of the CP to avoid delay-spread ISI
-        for i in (cp_len - 4)..cp_len {
+        let cp_len = if s == 7 { cp_0 } else { cp_n };
+        let start_offset = cp_len.saturating_sub(cp_corr_window);
+        for i in start_offset..cp_len {
             if current_idx + fft_size + i < rx_buffer.len() {
                 let delayed = rx_buffer[current_idx + i];
                 let advanced = rx_buffer[current_idx + fft_size + i];

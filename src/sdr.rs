@@ -210,7 +210,7 @@ pub fn run_sdr_thread(
         config::LO_OFFSET / 1000.0
     )));
 
-    let num_samples = (config::SAMPLE_RATE * 0.040) as usize; // 40ms buffer
+    let num_samples = (config::SAMPLE_RATE * 0.400) as usize; // 400ms (0.4 sec) buffer
     let mut rx_buffer = vec![Complex32::new(0.0, 0.0); num_samples];
 
     let is_sweep = !matches!(mode, ScanMode::TargetCell(_));
@@ -427,7 +427,7 @@ pub fn run_sdr_thread(
                                 mib.bandwidth, mib.sfn, mib.antennas
                             )));
 
-                            // If wide bandwidth is detected and we are in targeted analyzer mode (not sweep), re-capture at high sample rate to record SIB1
+                            // If wide bandwidth is detected and we are in targeted analyzer mode (not sweep), re-capture at full bandwidth sample rate to record full SIB1/PDCCH/PDSCH
                             let high_sample_rate = match mib.bandwidth.as_str() {
                                 "3 MHz (15 PRB)" => Some(3.84e6),
                                 "5 MHz (25 PRB)" => Some(7.68e6),
@@ -437,91 +437,96 @@ pub fn run_sdr_thread(
                                 _ => None,
                             };
 
-                            if let Some(rate) = high_sample_rate {
-                                let _ = tx.send(AppMessage::Log(format!(
-                                    "[+] Wide bandwidth ({}) detected. Re-capturing at {:.2} MHz to record full SIB1 signal...",
-                                    mib.bandwidth, rate / 1e6
-                                )));
+                            if !is_sweep {
+                                if let Some(rate) = high_sample_rate {
+                                    let _ = tx.send(AppMessage::Log(format!(
+                                        "[+] Wide bandwidth ({}) detected. Re-capturing at {:.2} MHz to record full PDCCH/PDSCH/SIB1 signal...",
+                                        mib.bandwidth, rate / 1e6
+                                    )));
 
-                                // 1. Stop current rx stream
-                                std::mem::drop(rx_stream);
+                                    // 1. Stop current rx stream
+                                    std::mem::drop(rx_stream);
 
-                                // 2. Set new sample rate on USRP
-                                usrp.set_rx_sample_rate(rate, 0).unwrap();
-                                thread::sleep(Duration::from_millis(50));
+                                    // 2. Set new sample rate on USRP
+                                    usrp.set_rx_sample_rate(rate, 0).unwrap();
+                                    thread::sleep(Duration::from_millis(50));
 
-                                // 3. Recreate rx stream
-                                let mut high_rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
+                                    // 3. Recreate rx stream
+                                    let mut high_rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
 
-                                // 4. Allocate buffer for 40ms at the high sample rate
-                                let high_num_samples = (rate * 0.040) as usize;
-                                let mut high_rx_buffer = vec![Complex32::new(0.0, 0.0); high_num_samples];
+                                    // 4. Allocate buffer for 400ms (0.4 sec) at the high sample rate
+                                    let high_num_samples = (rate * 0.400) as usize;
+                                    let mut high_rx_buffer = vec![Complex32::new(0.0, 0.0); high_num_samples];
 
-                                // 5. Capture the samples
-                                high_rx_stream
-                                    .send_command(&StreamCommand {
-                                        command_type: StreamCommandType::CountAndDone(high_num_samples as u64),
-                                        time: StreamTime::Now,
-                                    })
-                                    .unwrap();
+                                    // 5. Capture the samples
+                                    high_rx_stream
+                                        .send_command(&StreamCommand {
+                                            command_type: StreamCommandType::CountAndDone(high_num_samples as u64),
+                                            time: StreamTime::Now,
+                                        })
+                                        .unwrap();
 
-                                let mut r = 0;
-                                while r < high_num_samples {
-                                    let c = std::cmp::min(2000, high_num_samples - r);
-                                    match high_rx_stream.receive_simple(&mut high_rx_buffer[r..r + c]) {
-                                        Ok(metadata) => {
-                                            let received = metadata.samples();
-                                            if received == 0 {
-                                                thread::sleep(Duration::from_micros(10));
-                                                continue;
+                                    let mut r = 0;
+                                    while r < high_num_samples {
+                                        let c = std::cmp::min(2000, high_num_samples - r);
+                                        match high_rx_stream.receive_simple(&mut high_rx_buffer[r..r + c]) {
+                                            Ok(metadata) => {
+                                                let received = metadata.samples();
+                                                if received == 0 {
+                                                    thread::sleep(Duration::from_micros(10));
+                                                    continue;
+                                                }
+                                                r += received;
                                             }
-                                            r += received;
-                                        }
-                                        Err(_) => {
-                                            break;
+                                            Err(_) => {
+                                                break;
+                                            }
                                         }
                                     }
-                                }
 
-                                // 6. Compensate LO offset on the high-sample-rate buffer
-                                dsp::compensate_lo_offset(&mut high_rx_buffer, config::LO_OFFSET, rate);
+                                    // 6. Compensate LO offset on the high-sample-rate buffer
+                                    dsp::compensate_lo_offset(&mut high_rx_buffer, config::LO_OFFSET, rate);
 
-                                // Apply CFO correction using the estimated drift scaled to the high sample rate
-                                let high_drift = drift * (1.92e6 / rate) as f32;
-                                for (n, sample) in high_rx_buffer.iter_mut().enumerate() {
-                                    let phase_correction = -high_drift * (n as f32);
-                                    let rot = Complex32::new(phase_correction.cos(), phase_correction.sin());
-                                    *sample = *sample * rot;
-                                }
+                                    // 6b. Estimate & correct fresh CFO on high-sample-rate buffer using its own PSS peak
+                                    let high_fft_size = (rate / 1.92e6 * 128.0) as usize;
+                                    let (high_cp0, high_cpn) = (high_fft_size * 80 / 1024, high_fft_size * 72 / 1024);
+                                    let high_pss_ref = dsp::generate_time_domain_pss(config::PSS_ROOTS[best_root_idx], high_fft_size);
+                                    if let Some((high_peak, _)) = dsp::find_pss_peak(&high_rx_buffer, &high_pss_ref, 2.0, cfg.time_cfar) {
+                                        let high_cfo = dsp::correct_cfo_generic(&mut high_rx_buffer, high_peak, high_fft_size, high_cp0, high_cpn);
+                                        let _ = tx.send(AppMessage::Log(format!(
+                                            "[+] Fresh High-rate CFO Estimated & Corrected on capture: {:.4} rad/sample",
+                                            high_cfo
+                                        )));
+                                    }
 
-                                // 7. Save high-sample-rate buffer to recent_samples.bin
-                                let mut file_bytes = Vec::with_capacity(high_rx_buffer.len() * 8);
-                                for sample in &high_rx_buffer {
-                                    file_bytes.extend_from_slice(&sample.re.to_le_bytes());
-                                    file_bytes.extend_from_slice(&sample.im.to_le_bytes());
-                                }
-                                if let Err(e) = std::fs::write("recent_samples.bin", file_bytes) {
-                                    let _ = tx.send(AppMessage::Log(format!(
-                                        "[-] Failed to write recent_samples.bin: {}", e
-                                    )));
+                                    // 7. Save high-sample-rate buffer to recent_samples.bin
+                                    let mut file_bytes = Vec::with_capacity(high_rx_buffer.len() * 8);
+                                    for sample in &high_rx_buffer {
+                                        file_bytes.extend_from_slice(&sample.re.to_le_bytes());
+                                        file_bytes.extend_from_slice(&sample.im.to_le_bytes());
+                                    }
+                                    if let Err(e) = std::fs::write("recent_samples.bin", file_bytes) {
+                                        let _ = tx.send(AppMessage::Log(format!(
+                                            "[-] Failed to write recent_samples.bin: {}", e
+                                        )));
+                                    } else {
+                                        let _ = tx.send(AppMessage::Log(format!(
+                                            "[+] Saved full-bandwidth capture ({:.2} MHz, {} samples) to recent_samples.bin",
+                                            rate / 1e6, high_rx_buffer.len()
+                                        )));
+                                    }
+
+                                    // 8. Restore the USRP sample rate back to 1.92 MHz and recreate rx_stream
+                                    std::mem::drop(high_rx_stream);
+                                    usrp.set_rx_sample_rate(config::SAMPLE_RATE, 0).unwrap();
+                                    thread::sleep(Duration::from_millis(50));
+                                    rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
                                 } else {
-                                    let _ = tx.send(AppMessage::Log(format!(
-                                        "[+] Saved high-sample-rate capture ({} samples) to recent_samples.bin",
-                                        high_rx_buffer.len()
-                                    )));
+                                    let _ = tx.send(AppMessage::Log(
+                                        "[+] MIB decoded successfully. Saved 1.92 MHz capture to recent_samples.bin.".to_string(),
+                                    ));
                                 }
 
-                                // 8. Restore the USRP sample rate back to 1.92 MHz and recreate rx_stream
-                                std::mem::drop(high_rx_stream);
-                                usrp.set_rx_sample_rate(config::SAMPLE_RATE, 0).unwrap();
-                                thread::sleep(Duration::from_millis(50));
-                                rx_stream = usrp.get_rx_stream(&StreamArgs::new("fc32")).unwrap();
-                            }
-
-                            if !is_sweep {
-                                let _ = tx.send(AppMessage::Log(
-                                    "[+] MIB decoded successfully. Exiting continuous SDR capture loop...".to_string(),
-                                ));
                                 break;
                             }
                         } else {
