@@ -2077,6 +2077,307 @@ else
 end
 
 
+%% 14. Decoding SI-1 / SIB2 (PDSCH) on SI Window
+fprintf('\n==================================================\n');
+fprintf('=== Decoding SI-1 (SIB2) in SI Window ===\n');
+fprintf('==================================================\n');
+
+% SIB1 ASN.1 revealed:
+% SI-1 Periodicity: rf16 (16 radio frames = 160 ms)
+% SI Window Length: ms40 (40 ms = 40 subframes)
+% SIB2 is always mapped to SI-1 (first element in schedulingInfoList).
+
+% 1. Find SI-1 Window start frame (SFN mod 16 == 0)
+si1_win_start_sfn = -1;
+for f_off = [0, 16, -16, 32, -32]
+    cand_sfn = sfn_sf0 + f_off;
+    cand_sfn_mod16 = mod(cand_sfn, 16);
+    sfn_win0 = cand_sfn - cand_sfn_mod16;
+    sf_offset = (sfn_win0 - sfn_sf0) * 10;
+    candidate_start = subframe_0_start + sf_offset * SF_LEN_SAMPLES;
+    if candidate_start >= 1 && candidate_start + 40 * SF_LEN_SAMPLES <= length(rx_signal)
+        si1_win_start_sfn = sfn_win0;
+        break;
+    end
+end
+
+if si1_win_start_sfn >= 0
+    fprintf('[+] Found SI-1 Window starting at SFN = %d (SFN mod 16 = 0)\n', si1_win_start_sfn);
+    
+    sib2_decoded_successfully = false;
+    sib2_rx_bits = [];
+    
+    % Find all SI-1 40ms windows in the sample buffer
+    win_start_sfns = [];
+    for f_off = -30:30
+        cand_sfn = sfn_sf0 + f_off;
+        if mod(cand_sfn, 16) == 0
+            sf_offset = (cand_sfn - sfn_sf0) * 10;
+            candidate_start = subframe_0_start + sf_offset * SF_LEN_SAMPLES;
+            if candidate_start >= 1 && candidate_start + 40 * SF_LEN_SAMPLES <= length(rx_signal)
+                win_start_sfns = [win_start_sfns, cand_sfn];
+            end
+        end
+    end
+    
+    % Candidate subframes inside 40ms SI-1 window(s):
+    % 3GPP TS 36.331: SI-1 can be in any DL subframe EXCEPT sf #0 (MIB) and sf #5 of EVEN frames (SIB1).
+    cand_subframe_list = [];
+    for w_sfn = win_start_sfns
+        % Priority 1: Subframe 5 of ODD frames (e.g. SFN 721 SF 5, SFN 723 SF 5) - primary SI-1 location
+        for f_idx = [1, 3]
+            cand_subframe_list = [cand_subframe_list; w_sfn + f_idx, 5];
+        end
+        % Priority 2: Other DL subframes (1, 6, 7, 8, 9, 2, 3, 4) across all 4 frames in the window
+        for f_idx = 0:3
+            sfn_c = w_sfn + f_idx;
+            for sf_c = [1, 6, 7, 8, 9, 2, 3, 4]
+                cand_subframe_list = [cand_subframe_list; sfn_c, sf_c];
+            end
+        end
+    end
+    
+    for sf_idx = 1:size(cand_subframe_list, 1)
+        if sib2_decoded_successfully; break; end
+        
+        target_sfn = cand_subframe_list(sf_idx, 1);
+        target_sf  = cand_subframe_list(sf_idx, 2);
+        
+        % Double check 3GPP exclusion rule: never search SF 5 of even frames for SIB2
+        if mod(target_sfn, 2) == 0 && target_sf == 5
+            continue;
+        end
+        
+        % Calculate subframe start sample
+        sf_diff = (target_sfn - sfn_sf0) * 10 + target_sf;
+        sf_start_sample = subframe_0_start + sf_diff * SF_LEN_SAMPLES;
+        
+        if sf_start_sample < 1 || sf_start_sample + SF_LEN_SAMPLES - 1 > length(rx_signal)
+            continue;
+        end
+        
+        % Fine CRS timing alignment for target subframe
+        best_dt_si = 0;
+        max_crs_si = -Inf;
+        vsh_si = mod(pci, 6);
+        eff_rbs_si = min(bw_rbs, NDLRB);
+        crs_seq_si = get_crs(pci, target_sf, 0, eff_rbs_si);
+        
+        for dt_try = -16:16
+            c_try = sf_start_sample + dt_try;
+            if c_try < 1 || c_try + SF_LEN_SAMPLES > length(rx_signal); continue; end
+            sym0_t = rx_signal(c_try + CP_LEN_0 : c_try + CP_LEN_0 + FFT_SIZE - 1);
+            sym0_f = fft(sym0_t) / sqrt(FFT_SIZE);
+            sc_sym0 = [sym0_f(FFT_SIZE - eff_rbs_si*6 + 1 : end); sym0_f(2 : eff_rbs_si*6 + 1)];
+            
+            corr_val = 0;
+            for m_p = 0 : (2 * eff_rbs_si - 1)
+                k_r = 6 * m_p + mod(0 + vsh_si, 6) + 1;
+                corr_val = corr_val + sc_sym0(k_r) * conj(crs_seq_si(m_p + 1));
+            end
+            if abs(corr_val) > max_crs_si
+                max_crs_si = abs(corr_val);
+                best_dt_si = dt_try;
+            end
+        end
+        sf_start_sample = sf_start_sample + best_dt_si;
+        
+        % Extract 14 OFDM symbols
+        symbols_fft_si = zeros(14, FFT_SIZE);
+        cur_sample = sf_start_sample;
+        for s_idx = 1:14
+            cp_len = ternary(s_idx == 1 || s_idx == 8, CP_LEN_0, CP_LEN_N);
+            cur_sample = cur_sample + cp_len;
+            sym_t = rx_signal(cur_sample : cur_sample + FFT_SIZE - 1);
+            sym_f = fft(sym_t) / sqrt(FFT_SIZE);
+            symbols_fft_si(s_idx, :) = sym_f;
+            cur_sample = cur_sample + FFT_SIZE;
+        end
+        
+        effective_rbs = min(bw_rbs, NDLRB);
+        num_subcarriers = effective_rbs * 12;
+        sg_si = [symbols_fft_si(:, FFT_SIZE - effective_rbs*6 + 1 : end), symbols_fft_si(:, 2 : effective_rbs*6 + 1)].';
+        
+        % Channel estimate
+        enb_si = struct('NCellID', pci, 'NDLRB', effective_rbs, 'CellRefP', ports_val, 'CyclicPrefix', 'Normal', ...
+                        'NSubframe', target_sf, 'NFrame', target_sfn, 'Ng', ng_str, 'PHICHDuration', phich_dur, 'DuplexMode', 'FDD');
+        cec_si = struct('PilotAverage', 'UserDefined', 'FreqWindow', 13, 'TimeWindow', 9, ...
+                        'InterpType', 'Cubic', 'InterpWindow', 'Centred', 'InterpWinSize', 1);
+        try
+            [h4d_si, nest_si] = lteDLChannelEstimate(enb_si, cec_si, reshape(sg_si, [num_subcarriers, 14, 1]));
+            h_est_si = reshape(h4d_si, [num_subcarriers, 14, ports_val]);
+            nest_si = max(nest_si, 1e-6);
+        catch
+            continue;
+        end
+        
+        % Decode PCFICH
+        try
+            pcfichIndices = ltePCFICHIndices(enb_si, 'ports');
+            [r_pcfich, c_pcfich, ~] = ind2sub([num_subcarriers, 14, ports_val], pcfichIndices(:, 1));
+            pcfich_rx_syms = sg_si(sub2ind([num_subcarriers, 14], r_pcfich, c_pcfich));
+            pcfich_h = h_est_si(pcfichIndices);
+            [cfi_bits_si, ~] = ltePCFICHDecode(enb_si, pcfich_rx_syms, reshape(pcfich_h, [], 1, ports_val), nest_si);
+            cfi_si = lteCFIDecode(cfi_bits_si);
+        catch
+            cfi_si = 2;
+        end
+        enb_si.CFI = cfi_si;
+        
+        % Decode PDCCH & Search SI-RNTI (65535)
+        dci_found_si = false;
+        si_prbs = [];
+        si_mcs = 2;
+        si_rv = 0;
+        
+        try
+            pdcchIndices = ltePDCCHIndices(enb_si, 'ports');
+            [r_pdcch, c_pdcch, ~] = ind2sub([num_subcarriers, 14, ports_val], pdcchIndices(:, 1));
+            pdcch_rx_syms = sg_si(sub2ind([num_subcarriers, 14], r_pdcch, c_pdcch));
+            pdcch_h = h_est_si(pdcchIndices);
+            [pdcch_bits, ~] = ltePDCCHDecode(enb_si, pdcch_rx_syms, reshape(pdcch_h, [], 1, ports_val), nest_si);
+            
+            searchConfig_si = struct('SearchSpace', 'Common', 'RNTI', 65535, 'DCIFormat', 'Format1A');
+            [dci_si, ~] = ltePDCCHSearch(enb_si, searchConfig_si, pdcch_bits);
+            if isempty(dci_si)
+                searchConfig_si_1c = struct('SearchSpace', 'Common', 'RNTI', 65535, 'DCIFormat', 'Format1C');
+                [dci_si, ~] = ltePDCCHSearch(enb_si, searchConfig_si_1c, pdcch_bits);
+            end
+            
+            if ~isempty(dci_si)
+                dci_found_si = true;
+                si_prbs = lteDCIResourceAllocation(enb_si, dci_si{1});
+                if isfield(dci_si{1}, 'ModCoding')
+                    si_mcs = dci_si{1}.ModCoding;
+                end
+                if isfield(dci_si{1}, 'RV')
+                    si_rv = dci_si{1}.RV;
+                end
+                fprintf('  [+] SI-1 PDCCH Found at SFN=%d SF=%d! PRBs: %d..%d, MCS: %d, RV: %d\n', ...
+                    target_sfn, target_sf, si_prbs(1), si_prbs(end), si_mcs, si_rv);
+            end
+        catch
+        end
+        
+        % PRB candidates: DCI allocation if found, else blind allocations (0..5, 0..3, 0..7, etc.)
+        if dci_found_si && ~isempty(si_prbs)
+            prb_list_si = {si_prbs};
+        else
+            prb_list_si = {(0:5).', (0:3).', (0:7).', (0:1).', (0:9).'};
+        end
+        
+        rx_grid_3d_si = reshape(sg_si, [num_subcarriers, 14, 1]);
+        h_est_4d_si   = reshape(h_est_si, [num_subcarriers, 14, 1, ports_val]);
+        
+        for prb_idx = 1:length(prb_list_si)
+            if sib2_decoded_successfully; break; end
+            curr_prbs = prb_list_si{prb_idx};
+            curr_prbs = curr_prbs(curr_prbs < effective_rbs);
+            if isempty(curr_prbs); continue; end
+            
+            pdsch_si = struct();
+            if ports_val > 1
+                pdsch_si.TxScheme = 'TxDiversity';
+                pdsch_si.NLayers  = ports_val;
+            else
+                pdsch_si.TxScheme = 'Port0';
+                pdsch_si.NLayers  = 1;
+            end
+            pdsch_si.Modulation = 'QPSK';
+            pdsch_si.PRBSet = curr_prbs;
+            pdsch_si.RNTI = 65535;
+            pdsch_si.RV = si_rv;
+            
+            % Demodulate PDSCH
+            try
+                [llr_si, ~] = ltePDSCHDecode(enb_si, pdsch_si, rx_grid_3d_si, h_est_4d_si, nest_si);
+                if iscell(llr_si); llr_si = llr_si{1}; end
+            catch
+                continue;
+            end
+            
+            % Calculate TBS candidates based on DCI MCS and PRB count
+            mcs_to_itbs_si = [0:9, 9:15, 15:26];
+            if si_mcs >= 0 && si_mcs <= 28
+                itbs_si = mcs_to_itbs_si(si_mcs + 1);
+                tbs_from_dci = lteTBS(length(curr_prbs), itbs_si);
+            else
+                tbs_from_dci = 1032;
+            end
+            
+            % Generate comprehensive TBS candidate list
+            standard_tbs_list = [176; 208; 144; 256; 328; 400; 480; 504; 552; 616; 712; 120; 152; 224; 88; 104; 136; 168; 184];
+            extended_tbs_list = [872; 936; 968; 1000; 1032; 1064; 1096; 1128; 1160; 1192; 1224; 1256; 1288; 1320; 1352; 1384; 1416; 1480; 1544; 1608; 1672; 1736; 1800; 1864; 1928; 1992; 2024; 2088; 2152; 2216; 2264; 2328; 2360; 2424; 2472];
+            
+            try
+                all_prb_tbs = lteTBS(length(curr_prbs), 0:26);
+            catch
+                all_prb_tbs = [];
+            end
+            
+            tbs_candidates_si = unique([tbs_from_dci; all_prb_tbs; standard_tbs_list; extended_tbs_list]);
+            
+            for sign_flip = [1, -1]
+                if sib2_decoded_successfully; break; end
+                llr_try_si = sign_flip * double(llr_si);
+                
+                for tbs_try = tbs_candidates_si.'
+                    pdsch_dec_si = pdsch_si;
+                    pdsch_dec_si.NLayers = 1;
+                    try
+                        [bd_si, cd_si] = lteDLSCHDecode(enb_si, pdsch_dec_si, tbs_try, llr_try_si);
+                        if iscell(cd_si); cd_si = cd_si{1}; end
+                        if double(cd_si) == 0
+                            if iscell(bd_si); bd_si = bd_si{1}; end
+                            if any(double(bd_si))
+                                % Safeguard: skip if payload matches SIB1
+                                if exist('sib1_rx_bits', 'var') && ~isempty(sib1_rx_bits) && isequal(double(bd_si), double(sib1_rx_bits))
+                                    continue;
+                                end
+                                
+                                fprintf('\n==================================================\n');
+                                fprintf('  [+] [SIB2 / SI-1 DECODED SUCCESSFULLY!]\n');
+                                fprintf('  SFN = %d, Subframe = %d, TBS = %d bits, RV = %d\n', target_sfn, target_sf, tbs_try, si_rv);
+                                fprintf('==================================================\n');
+                                
+                                sib2_rx_bits = double(bd_si);
+                                sib2_decoded_successfully = true;
+                                
+                                % Print bit stream and hex representation
+                                bit_str = sprintf('%d', sib2_rx_bits.');
+                                fprintf('  Raw Bits (%d bits): %s\n', length(sib2_rx_bits), bit_str);
+                                
+                                % Convert bits to Hex
+                                num_bytes = floor(length(sib2_rx_bits) / 8);
+                                hex_bytes = '';
+                                for b_i = 1:num_bytes
+                                    byte_bits = sib2_rx_bits((b_i-1)*8 + 1 : b_i*8).';
+                                    byte_val = sum(byte_bits .* [128 64 32 16 8 4 2 1]);
+                                    hex_bytes = [hex_bytes, sprintf('%02X ', byte_val)];
+                                end
+                                fprintf('  Payload Hex Bytes: %s\n\n', hex_bytes);
+                                
+                                fd_debug = fopen('debug_output.txt', 'a');
+                                fprintf(fd_debug, 'SIB2 Decode SUCCESS: SFN=%d, SF=%d, TBS=%d, Hex=%s\n', ...
+                                    target_sfn, target_sf, tbs_try, hex_bytes);
+                                fclose(fd_debug);
+                                break;
+                            end
+                        end
+                    catch
+                    end
+                end
+            end
+        end
+    end
+    if ~sib2_decoded_successfully
+        fprintf('[-] SIB2 / SI-1 decoding sweep complete: CRC check did not pass in SI window.\n');
+    end
+else
+    fprintf('[-] Could not locate SFN mod 16 = 0 frame in sample buffer for SI-1 window.\n');
+end
+
+
 
 % Helper to generate CRS pilots
 function crs = get_crs(pci, ns, l, ndl_rb)
